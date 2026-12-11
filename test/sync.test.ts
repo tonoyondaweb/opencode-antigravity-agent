@@ -112,4 +112,27 @@ describe("SyncDecision", () => {
     ];
     expect(decideSync(turn2Plan, record)).toEqual({ kind: "changed", start: 0 });
   });
+
+  test("ignores mid-conversation system updates in fingerprintSystemPrompt so cache stays warm", () => {
+    const turn1: LanguageModelV3Prompt = [
+      { role: "system", content: "Base system prompt" },
+      userMsg("hello"),
+    ];
+    const record = {
+      groups: fingerprintPrompt(turn1),
+      systemHash: fingerprintSystemPrompt(turn1),
+      expectingAssistantReply: true,
+    };
+
+    const turn2: LanguageModelV3Prompt = [
+      { role: "system", content: "Base system prompt" },
+      userMsg("hello"),
+      assistantMsg("hi"),
+      { role: "system", content: "Mid-conversation catalog update" },
+      userMsg("follow up"),
+    ];
+
+    expect(fingerprintSystemPrompt(turn2)).toBe(record.systemHash);
+    expect(decideSync(turn2, record)).toEqual({ kind: "continue", start: 4 });
+  });
 });

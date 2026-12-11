@@ -8,6 +8,7 @@ import {
 } from "./integration.js";
 import { registerProfileProvider } from "./provider.js";
 import { registerQuotaAdvertisement } from "./quota.js";
+import { createPluginSessionBindingStore } from "./session-store.js";
 import { SessionManager } from "./sessions.js";
 
 export const ID = "opencode.provider.antigravity-agent";
@@ -16,6 +17,7 @@ export default Plugin.define({
   id: ID,
   setup: async (ctx) => {
     const config = resolvePluginConfig(ctx.options as Readonly<Record<string, unknown>> | undefined);
+    const bindingStore = createPluginSessionBindingStore(ctx.storage);
     const managers = new Map<string, SessionManager>();
     const refreshers = new Map<string, () => Promise<void>>();
 
@@ -23,7 +25,7 @@ export default Plugin.define({
       config.profiles.map(async (profile) => {
         const resolveProfile = () => resolveActiveProfile(ctx, profile);
         const resolveActive = () => resolveActiveProfileWithConnection(ctx, profile);
-        const sessions = new SessionManager(config, profile, ctx.location.directory, resolveProfile);
+        const sessions = new SessionManager(config, profile, ctx.location.directory, resolveProfile, bindingStore);
         managers.set(profile.id, sessions);
 
         const { refresh } = await registerProfileProvider(ctx, config, profile, resolveActive);
@@ -47,7 +49,7 @@ export default Plugin.define({
           if (event.type === "session.deleted") {
             const sessionID = (event.data as { sessionID?: string } | undefined)?.sessionID;
             if (!sessionID) continue;
-            await Promise.all([...managers.values()].map((m) => m.retire(sessionID)));
+            await Promise.all([...managers.values()].map((m) => m.retire(sessionID, { dropBinding: true })));
           } else {
             const integrationID = (event.data as { integrationID?: string } | undefined)?.integrationID;
             if (!integrationID) continue;
@@ -55,8 +57,12 @@ export default Plugin.define({
             if (refresh) {
               const matched = config.profiles.find((p) => profileProviderId(p) === integrationID);
               if (matched) {
-                // Retire live sessions bound to the previous account for this profile only.
-                await managers.get(matched.id)?.closeAll();
+                // Retire live sessions and clear persisted bindings for the previous account on this profile only.
+                const mgr = managers.get(matched.id);
+                if (mgr) {
+                  await mgr.closeAll();
+                  await mgr.clearBindings();
+                }
               }
               void refresh().catch(() => undefined);
               if (matched) {
@@ -91,3 +97,9 @@ export { OpenCodeMcpServer } from "./mcp/server.js";
 export { PendingTools } from "./mcp/pending.js";
 export { decideSync } from "./sync/decide.js";
 export { fingerprintPrompt, fingerprintSystemPrompt } from "./sync/fingerprint.js";
+export {
+  createMemorySessionBindingStore,
+  createPluginSessionBindingStore,
+  type PersistedSessionBinding,
+  type SessionBindingStore,
+} from "./session-store.js";

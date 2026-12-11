@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { convertPromptSliceToAcp, DEFAULT_MAX_SEED_CONTEXT_CHARS } from "../src/language-model/convert-prompt.js";
+import {
+  convertPromptSliceToAcp,
+  DEFAULT_MAX_SEED_CONTEXT_CHARS,
+  extractSystemPrompt,
+  extractSystemUpdatesAfterTrailingTools,
+  extractSystemUpdatesSince,
+  extractTrailingToolResults,
+} from "../src/language-model/convert-prompt.js";
 
 function userMsg(text: string): LanguageModelV3Prompt[number] {
   return { role: "user", content: [{ type: "text", text }] };
@@ -78,5 +85,44 @@ describe("convertPromptSliceToAcp", () => {
       expect(blocks[1]!.text).toContain("build succeeded with 0 errors");
       expect(blocks[1]!.text).toContain("Continue from the latest tool results above");
     }
+  });
+
+  test("extracts only leading base system prompt and forwards mid-conversation system updates as <system-update>", () => {
+    const prompt: LanguageModelV3Prompt = [
+      { role: "system", content: "Base system prompt" },
+      userMsg("Turn 1"),
+      assistantMsg("Reply 1"),
+      { role: "system", content: "Catalog updated: added tool foo" },
+      userMsg("Turn 2"),
+    ];
+
+    expect(extractSystemPrompt(prompt)).toBe("Base system prompt");
+    expect(extractSystemUpdatesSince(prompt, 3)).toEqual(["Catalog updated: added tool foo"]);
+
+    const blocks = convertPromptSliceToAcp(prompt, 3);
+    expect(blocks.length).toBe(2);
+    expect(blocks[0]).toEqual({
+      type: "text",
+      text: "<system-update>\nCatalog updated: added tool foo\n</system-update>",
+    });
+    expect(blocks[1]).toEqual({ type: "text", text: "Turn 2" });
+  });
+
+  test("extractTrailingToolResults skips trailing/interleaved system messages and captures trailing system updates", () => {
+    const prompt: LanguageModelV3Prompt = [
+      { role: "system", content: "Base" },
+      userMsg("Run tool"),
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "tc_1", toolName: "execute", input: {} }],
+      },
+      toolMsg("execute", "ok"),
+      { role: "system", content: "Tab switched to docs" },
+    ];
+
+    const results = extractTrailingToolResults(prompt);
+    expect(results.length).toBe(1);
+    expect(results[0]!.toolCallId).toBe("tc_1");
+    expect(extractSystemUpdatesAfterTrailingTools(prompt)).toEqual(["Tab switched to docs"]);
   });
 });

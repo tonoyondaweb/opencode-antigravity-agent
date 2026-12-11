@@ -35,8 +35,18 @@ export interface PluginConfig {
   readonly agentName: string;
   /** Whether to disable telemetry on `agy acp` (`--disable-telemetry`). */
   readonly disableTelemetry: boolean;
-  /** Idle timeout in ms before shutting down an unused `agy acp` worker process. */
+  /**
+   * Idle timeout in ms before retiring an unused `agy acp` worker process (default: 15 min).
+   * Evicted sessions are persisted and reattached via `session/resume` on the next turn.
+   * Set to 0 to disable time-based idle eviction.
+   */
   readonly idleTimeoutMs: number;
+  /**
+   * Maximum number of live resident `agy acp` sessions kept in memory per profile (LRU cap,
+   * default: 6). Oldest idle sessions beyond this cap are evicted and later resumed via
+   * `session/resume`. Set to 0 for unlimited.
+   */
+  readonly maxResidentSessions: number;
   /**
    * Safety margin subtracted from Antigravity's reported context window when advertising
    * `limit.context` to OpenCode, guaranteeing OpenCode compacts before AGY's internal
@@ -84,7 +94,12 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
       : DEFAULT_AGENT_NAME;
 
   const disableTelemetry = raw?.disableTelemetry === true;
-  const idleTimeoutMs = typeof raw?.idleTimeoutMs === "number" && raw.idleTimeoutMs > 0 ? raw.idleTimeoutMs : 5 * 60_000;
+  const idleTimeoutMs =
+    typeof raw?.idleTimeoutMs === "number" && raw.idleTimeoutMs >= 0 ? raw.idleTimeoutMs : 15 * 60_000;
+  const maxResidentSessions =
+    typeof raw?.maxResidentSessions === "number" && raw.maxResidentSessions >= 0
+      ? Math.floor(raw.maxResidentSessions)
+      : 6;
   const compactionHeadroomTokens =
     typeof raw?.compactionHeadroomTokens === "number" && raw.compactionHeadroomTokens >= 0
       ? raw.compactionHeadroomTokens
@@ -145,6 +160,7 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
     agentName,
     disableTelemetry,
     idleTimeoutMs,
+    maxResidentSessions,
     compactionHeadroomTokens,
     maxMcpToolOutputChars,
     toolCallBatchMs,

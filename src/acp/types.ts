@@ -116,8 +116,18 @@ export type AcpPromptBlock =
   | { readonly type: "image"; readonly data: string; readonly mimeType: string }
   | { readonly type: "audio"; readonly data: string; readonly mimeType: string };
 
+export interface AcpPromptUsage {
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly cachedReadTokens?: number;
+  readonly cachedWriteTokens?: number;
+  readonly thoughtTokens?: number;
+  readonly totalTokens?: number;
+}
+
 export interface AcpPromptResult {
   readonly stopReason: string;
+  readonly usage?: AcpPromptUsage;
 }
 
 export type AcpSessionUpdate =

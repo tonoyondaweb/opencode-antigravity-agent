@@ -205,6 +205,10 @@ export class AgyAcpClient {
     return Boolean(this.initResult?.agentCapabilities?.sessionCapabilities?.fork);
   }
 
+  get supportsResume(): boolean {
+    return Boolean(this.initResult?.agentCapabilities?.sessionCapabilities?.resume);
+  }
+
   private sendRaw(message: unknown): void {
     if (this.closed) throw new Error("agy acp process is closed");
     this.proc.stdin.write(`${JSON.stringify(message)}\n`);
@@ -259,6 +263,18 @@ export class AgyAcpClient {
     readonly mcpServers: readonly AcpHttpMcpServer[];
   }): Promise<AcpSessionResult> {
     return this.call<AcpSessionResult>("session/fork", {
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      mcpServers: params.mcpServers,
+    });
+  }
+
+  resumeSession(params: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly mcpServers: readonly AcpHttpMcpServer[];
+  }): Promise<AcpSessionResult> {
+    return this.call<AcpSessionResult>("session/resume", {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers,

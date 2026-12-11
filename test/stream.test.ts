@@ -57,4 +57,50 @@ describe("createStreamConverter", () => {
     const fin = conv.finish("end_turn", false);
     expect(fin.some((p) => p.type === "error")).toBe(true);
   });
+
+  test("prefers authoritative promptUsage with cacheRead, cacheWrite, and thoughtTokens when provided", () => {
+    const conv = createStreamConverter();
+    conv.pushUpdate({ sessionUpdate: "usage_update", used: 12_000, size: 1_048_576 });
+    conv.pushUpdate({ sessionUpdate: "agent_thought_chunk", content: { text: "let me think" } });
+    conv.pushUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "Done." } });
+
+    const fin = conv.finish("end_turn", false, {
+      inputTokens: 800,
+      cachedReadTokens: 11_200,
+      cachedWriteTokens: 400,
+      outputTokens: 150,
+      thoughtTokens: 90,
+      totalTokens: 12_550,
+    });
+    const finishPart = fin.find((p) => p.type === "finish");
+    expect(finishPart && finishPart.type === "finish" ? finishPart.usage : undefined).toEqual({
+      inputTokens: {
+        total: 12_400,
+        noCache: 800,
+        cacheRead: 11_200,
+        cacheWrite: 400,
+      },
+      outputTokens: {
+        total: 150,
+        text: 60,
+        reasoning: 90,
+      },
+    });
+    expect(conv.getLatestUsedTokens()).toBe(12_550);
+  });
+
+  test("carries initialUsedTokens and counts toolCallChars on mid-turn tool steps", () => {
+    const conv = createStreamConverter({ initialUsedTokens: 9500 });
+    conv.pushToolCall({
+      toolCallId: "tc_1",
+      toolName: "execute",
+      input: JSON.stringify({ code: "return 42;" }),
+    });
+
+    const fin = conv.finish("end_turn", true);
+    const finishPart = fin.find((p) => p.type === "finish");
+    expect(finishPart && finishPart.type === "finish" ? finishPart.usage.inputTokens.total : 0).toBe(9500);
+    expect(finishPart && finishPart.type === "finish" ? finishPart.usage.outputTokens.text : 0).toBeGreaterThan(0);
+    expect(finishPart && finishPart.type === "finish" ? finishPart.finishReason.unified : undefined).toBe("tool-calls");
+  });
 });

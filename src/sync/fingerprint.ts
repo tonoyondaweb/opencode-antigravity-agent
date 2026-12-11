@@ -13,13 +13,16 @@ function stableHash(value: unknown): string {
 }
 
 /**
- * Computes a deterministic hash of all non-empty system prompt messages so mid-session
- * system prompt changes (mode switches, agent switches, `cd`) trigger a clean rotation.
+ * Computes a deterministic hash of the leading base system prompt messages (before the
+ * first non-system conversation message). Mid-conversation incremental `system` updates
+ * (e.g. Code Mode catalog updates or browser tab notifications) are excluded so they can
+ * be forwarded append-only without killing the live `agy acp` session and KV cache.
  */
 export function fingerprintSystemPrompt(prompt: LanguageModelV3Prompt): string | undefined {
   const parts: string[] = [];
   for (const msg of prompt) {
-    if (msg.role === "system" && msg.content.trim().length > 0) {
+    if (msg.role !== "system") break;
+    if (msg.content.trim().length > 0) {
       parts.push(msg.content);
     }
   }

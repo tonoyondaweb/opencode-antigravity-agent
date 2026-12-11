@@ -12,10 +12,15 @@ export interface ExtractedToolResult {
   readonly result: McpToolCallResult;
 }
 
+/**
+ * Extracts the leading base system prompt messages (before the first non-system message)
+ * for `session/new` `appendSystemPrompt` or compaction instructions.
+ */
 export function extractSystemPrompt(prompt: LanguageModelV3Prompt): string | undefined {
   const parts: string[] = [];
   for (const msg of prompt) {
-    if (msg.role === "system" && msg.content.trim().length > 0) {
+    if (msg.role !== "system") break;
+    if (msg.content.trim().length > 0) {
       parts.push(msg.content);
     }
   }
@@ -23,13 +28,50 @@ export function extractSystemPrompt(prompt: LanguageModelV3Prompt): string | und
 }
 
 /**
+ * Extracts any non-empty `system` messages appended after `fromIndex` (e.g. incremental
+ * Code Mode catalog updates or browser tab notices between turns).
+ */
+export function extractSystemUpdatesSince(
+  prompt: LanguageModelV3Prompt,
+  fromIndex: number,
+): string[] {
+  const updates: string[] = [];
+  for (let i = Math.max(0, fromIndex); i < prompt.length; i++) {
+    const msg = prompt[i]!;
+    if (msg.role === "system" && msg.content.trim().length > 0) {
+      updates.push(msg.content.trim());
+    }
+  }
+  return updates;
+}
+
+/**
+ * Extracts non-empty `system` messages that appear *after* the trailing `tool` messages
+ * (e.g. mid-turn catalog updates injected while tools were executing).
+ */
+export function extractSystemUpdatesAfterTrailingTools(prompt: LanguageModelV3Prompt): string[] {
+  const trailing: string[] = [];
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const msg = prompt[i]!;
+    if (msg.role === "system") {
+      if (msg.content.trim().length > 0) trailing.unshift(msg.content.trim());
+      continue;
+    }
+    break;
+  }
+  return trailing;
+}
+
+/**
  * Extracts trailing `tool-result` parts from the prompt so they can be fed back
- * into paused `PendingTools` MCP requests.
+ * into paused `PendingTools` MCP requests. Skips trailing/interleaved `system`
+ * messages so mid-turn system updates never kill a live paused session.
  */
 export function extractTrailingToolResults(prompt: LanguageModelV3Prompt): ExtractedToolResult[] {
   const results: ExtractedToolResult[] = [];
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]!;
+    if (msg.role === "system") continue;
     if (msg.role !== "tool") break;
     for (const part of msg.content) {
       if (part.type !== "tool-result") continue;
@@ -189,11 +231,41 @@ export function convertPromptSliceToAcp(
   prompt: LanguageModelV3Prompt,
   startIndex: number,
   maxSeedContextChars = DEFAULT_MAX_SEED_CONTEXT_CHARS,
+  extraSystemUpdates?: readonly string[],
 ): AcpPromptBlock[] {
-  const slice = prompt.slice(startIndex).filter((m) => m.role !== "system");
-  if (slice.length === 0) return [];
-
+  const rawSlice = prompt.slice(startIndex);
+  const slice = rawSlice.filter((m) => m.role !== "system");
   const blocks: AcpPromptBlock[] = [];
+
+  // Forward incremental mid-conversation system updates (excluding leading base system messages at index 0).
+  const firstNonSystemIdx = prompt.findIndex((m) => m.role !== "system");
+  const inlineSystemUpdates: string[] = [];
+  if (extraSystemUpdates) {
+    for (const u of extraSystemUpdates) {
+      if (u.trim().length > 0) inlineSystemUpdates.push(u.trim());
+    }
+  }
+  if (firstNonSystemIdx !== -1) {
+    const scanStart = Math.max(startIndex, firstNonSystemIdx + 1);
+    for (let i = scanStart; i < prompt.length; i++) {
+      const msg = prompt[i]!;
+      if (msg.role === "system" && msg.content.trim().length > 0) {
+        const text = msg.content.trim();
+        if (!inlineSystemUpdates.includes(text)) {
+          inlineSystemUpdates.push(text);
+        }
+      }
+    }
+  }
+
+  if (inlineSystemUpdates.length > 0) {
+    blocks.push({
+      type: "text",
+      text: `<system-update>\n${inlineSystemUpdates.join("\n\n")}\n</system-update>`,
+    });
+  }
+
+  if (slice.length === 0) return blocks;
   const last = slice[slice.length - 1]!;
 
   // If resuming mid-turn after a session rotation, keep trailing tool results explicit at the end.
