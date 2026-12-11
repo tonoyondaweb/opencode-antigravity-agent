@@ -1,0 +1,36 @@
+{
+  "name": "opencode-antigravity-agent",
+  "version": "0.1.0",
+  "description": "Standalone OpenCode v2.5+ plugin that drives Google Antigravity via unmodified `agy acp` with OpenCode-owned tools (MCP), compaction, and multi-profile support.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./gui-experimental": "./dist/gui.cjs"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && cp src/gui.cjs dist/gui.cjs",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@ai-sdk/provider": "3.0.19"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.5.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@types/bun": "latest",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,82 @@
+import { describe, expect, test } from "bun:test";
+import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
+import { convertPromptSliceToAcp, DEFAULT_MAX_SEED_CONTEXT_CHARS } from "../src/language-model/convert-prompt.js";
+
+function userMsg(text: string): LanguageModelV3Prompt[number] {
+  return { role: "user", content: [{ type: "text", text }] };
+}
+
+function assistantMsg(text: string): LanguageModelV3Prompt[number] {
+  return { role: "assistant", content: [{ type: "text", text }] };
+}
+
+function toolMsg(toolName: string, text: string): LanguageModelV3Prompt[number] {
+  return {
+    role: "tool",
+    content: [
+      {
+        type: "tool-result",
+        toolCallId: "tc_1",
+        toolName,
+        output: { type: "text", value: text },
+      },
+    ],
+  };
+}
+
+describe("convertPromptSliceToAcp", () => {
+  test("bounds oversized seed history by omitting oldest turns and preserving newest turns + latest user prompt", () => {
+    const prompt: LanguageModelV3Prompt = [
+      userMsg("OLD_TURN_1: identify gaps and ToS"),
+      assistantMsg("OLD_REPLY_1"),
+      toolMsg("execute", "X".repeat(120_000)),
+      toolMsg("execute", "Y".repeat(120_000)),
+      userMsg("RECENT_TURN_5: park ToS and fix gaps"),
+      assistantMsg("RECENT_REPLY_5: implementation plan"),
+      userMsg("LATEST_USER_REQUEST: fix the UI bug ASAP"),
+    ];
+
+    const blocks = convertPromptSliceToAcp(prompt, 0, 12_000);
+    expect(blocks.length).toBe(2);
+
+    const ctxBlock = blocks[0]!;
+    const userBlock = blocks[1]!;
+    expect(ctxBlock.type).toBe("text");
+    expect(userBlock.type).toBe("text");
+
+    if (ctxBlock.type === "text" && userBlock.type === "text") {
+      // Context stays tightly bounded so agy acp never tail-truncates <USER_REQUEST>.
+      expect(ctxBlock.text.length).toBeLessThan(12_500);
+      // Recent turns are preserved verbatim.
+      expect(ctxBlock.text).toContain("RECENT_TURN_5: park ToS and fix gaps");
+      expect(ctxBlock.text).toContain("RECENT_REPLY_5: implementation plan");
+      // Latest user prompt is always delivered intact as its own trailing block.
+      expect(userBlock.text).toBe("LATEST_USER_REQUEST: fix the UI bug ASAP");
+    }
+  });
+
+  test("handles mid-turn rotation ending on tool results with explicit <latest_tool_results> block", () => {
+    const prompt: LanguageModelV3Prompt = [
+      userMsg("OLD_TURN_1"),
+      toolMsg("execute", "A".repeat(80_000)),
+      userMsg("CURRENT_TASK: implement all fixes and build"),
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "tc_9", toolName: "execute", input: { code: "bun run build" } }],
+      },
+      toolMsg("execute", "build succeeded with 0 errors"),
+    ];
+
+    const blocks = convertPromptSliceToAcp(prompt, 0, DEFAULT_MAX_SEED_CONTEXT_CHARS);
+    expect(blocks.length).toBe(2);
+    expect(blocks[0]!.type).toBe("text");
+    expect(blocks[1]!.type).toBe("text");
+
+    if (blocks[0]!.type === "text" && blocks[1]!.type === "text") {
+      expect(blocks[0]!.text).toContain("CURRENT_TASK: implement all fixes and build");
+      expect(blocks[1]!.text).toContain("<latest_tool_results>");
+      expect(blocks[1]!.text).toContain("build succeeded with 0 errors");
+      expect(blocks[1]!.text).toContain("Continue from the latest tool results above");
+    }
+  });
+});

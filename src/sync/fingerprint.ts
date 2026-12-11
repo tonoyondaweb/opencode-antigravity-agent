@@ -1,0 +1,60 @@
+import crypto from "node:crypto";
+import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
+
+export interface PromptGroup {
+  readonly role: "user" | "assistant" | "tool";
+  readonly start: number;
+  readonly end: number;
+  readonly hash: string;
+}
+
+function stableHash(value: unknown): string {
+  return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
+}
+
+/**
+ * Computes a deterministic hash of all non-empty system prompt messages so mid-session
+ * system prompt changes (mode switches, agent switches, `cd`) trigger a clean rotation.
+ */
+export function fingerprintSystemPrompt(prompt: LanguageModelV3Prompt): string | undefined {
+  const parts: string[] = [];
+  for (const msg of prompt) {
+    if (msg.role === "system" && msg.content.trim().length > 0) {
+      parts.push(msg.content);
+    }
+  }
+  return parts.length > 0 ? stableHash(parts) : undefined;
+}
+
+/**
+ * Groups consecutive non-system messages of the same role and computes a deterministic hash
+ * per group. Used by `SyncDecision` to detect whether OpenCode's history prefix still matches
+ * the live `agy acp` session, or whether compaction / undo / cross-provider switch happened.
+ */
+export function fingerprintPrompt(prompt: LanguageModelV3Prompt): PromptGroup[] {
+  const groups: PromptGroup[] = [];
+  let i = 0;
+
+  while (i < prompt.length) {
+    const msg = prompt[i]!;
+    if (msg.role === "system") {
+      i++;
+      continue;
+    }
+
+    const role = msg.role;
+    const start = i;
+    while (i < prompt.length && prompt[i]!.role === role) {
+      i++;
+    }
+    const slice = prompt.slice(start, i);
+    groups.push({
+      role,
+      start,
+      end: i,
+      hash: stableHash(slice),
+    });
+  }
+
+  return groups;
+}
