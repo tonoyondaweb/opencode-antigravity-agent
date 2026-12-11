@@ -139,19 +139,28 @@ export class SessionManager {
   markIdle(opencodeSessionId: string): void {
     const k = this.key(opencodeSessionId);
     const session = this.live.get(k);
-    if (!session) return;
+    if (!session || session.activeStep || session.pendingTools.hasPending) return;
     this.clearIdleTimer(session);
     session.idleTimer = setTimeout(() => {
-      void this.retire(opencodeSessionId);
+      void this.withSessionLock(k, async () => {
+        if (this.live.get(k) !== session) return;
+        if (session.activeStep || session.pendingTools.hasPending) return;
+        await this.retireUnlocked(opencodeSessionId);
+      }).catch(() => undefined);
     }, this.config.idleTimeoutMs);
   }
 
-  async retire(opencodeSessionId: string): Promise<void> {
+  private async retireUnlocked(opencodeSessionId: string): Promise<void> {
     const k = this.key(opencodeSessionId);
     const session = this.live.get(k);
     if (!session) return;
     this.live.delete(k);
     await this.releaseSession(session, "Session closed.");
+  }
+
+  async retire(opencodeSessionId: string): Promise<void> {
+    const k = this.key(opencodeSessionId);
+    await this.withSessionLock(k, () => this.retireUnlocked(opencodeSessionId));
   }
 
   async closeAll(): Promise<void> {
@@ -189,7 +198,7 @@ export class SessionManager {
     let session = this.live.get(k);
 
     if (session?.handle.client.isClosed) {
-      await this.retire(opencodeSessionId);
+      await this.retireUnlocked(opencodeSessionId);
       session = undefined;
     }
 
@@ -203,23 +212,31 @@ export class SessionManager {
       // User interrupted or changed history while tools were pending -> cancel & rotate
       session.pendingTools.cancelAll("History changed.");
       session.handle.client.cancel(session.agySessionId);
-      await this.retire(opencodeSessionId);
+      await this.retireUnlocked(opencodeSessionId);
       session = undefined;
     }
 
     // Decide whether to continue the live session or rotate (e.g. after OpenCode compaction or system prompt change)
     let sync = decideSync(req.prompt, session?.history);
     if (session && (sync.kind === "changed" || sync.kind === "fresh")) {
-      await this.retire(opencodeSessionId);
+      await this.retireUnlocked(opencodeSessionId);
       session = undefined;
     }
 
     if (!session) {
-      session = await this.createLiveSession(opencodeSessionId, req);
+      session = await this.createLiveSession(opencodeSessionId, req, true);
       this.live.set(k, session);
       // If createLiveSession adopted a forked session with inherited history, recompute sync against it.
+      // If the fork already diverged from the source history, rotate immediately to a clean isolated session
+      // so we never duplicate the entire conversation onto already-forked ACP history.
       if (session.history) {
         sync = decideSync(req.prompt, session.history);
+        if (sync.kind === "changed" || sync.kind === "fresh") {
+          await this.retireUnlocked(opencodeSessionId);
+          session = await this.createLiveSession(opencodeSessionId, req, false);
+          this.live.set(k, session);
+          sync = decideSync(req.prompt, undefined);
+        }
       }
     } else {
       this.clearIdleTimer(session);
@@ -267,7 +284,11 @@ export class SessionManager {
     });
   }
 
-  private async createLiveSession(opencodeSessionId: string, req: RunTurnRequest): Promise<LiveSession> {
+  private async createLiveSession(
+    opencodeSessionId: string,
+    req: RunTurnRequest,
+    allowFork = true,
+  ): Promise<LiveSession> {
     const profile = await this.resolveProfile();
     const profileKey = profileIdentityKey(profile);
     const systemHash = fingerprintSystemPrompt(req.prompt);
@@ -278,14 +299,15 @@ export class SessionManager {
     });
 
     // If forked from another live OpenCode session whose client supports native `session/fork`,
-    // only share the handle when the source is idle (no pending tools) and matches profile & system prompt.
-    if (req.sourceSessionId && req.sourceSessionId !== opencodeSessionId) {
+    // only share the handle when the source is idle (no pending tools or active prompt) and matches profile & system prompt.
+    if (allowFork && req.sourceSessionId && req.sourceSessionId !== opencodeSessionId) {
       const source = this.live.get(this.key(req.sourceSessionId));
       const canShareFork =
         source &&
         !source.handle.client.isClosed &&
         source.handle.client.supportsFork &&
         !source.pendingTools.hasPending &&
+        !source.activePromptPromise &&
         source.profileKey === profileKey &&
         source.history?.systemHash === systemHash;
 
@@ -319,16 +341,17 @@ export class SessionManager {
     }
 
     const listeners = new Map<string, (update: AcpSessionUpdate) => void>();
-    const client = await AgyAcpClient.start({
-      config: this.config,
-      profile,
-      cwd: this.cwd,
-      onUpdate: (sid, update) => {
-        listeners.get(sid)?.(update);
-      },
-    });
-
+    let client: AgyAcpClient | undefined;
     try {
+      client = await AgyAcpClient.start({
+        config: this.config,
+        profile,
+        cwd: this.cwd,
+        onUpdate: (sid, update) => {
+          listeners.get(sid)?.(update);
+        },
+      });
+
       const systemAppend = extractSystemPrompt(req.prompt);
       const created = await client.newSession({
         cwd: this.cwd,
@@ -349,7 +372,7 @@ export class SessionManager {
       this.attachPersistentSessionHandlers(liveSession);
       return liveSession;
     } catch (err) {
-      client.close();
+      client?.close();
       await mcpServer.close();
       throw err;
     }
@@ -374,14 +397,13 @@ export class SessionManager {
   ): Promise<void> {
     this.clearIdleTimer(session);
     session.mcpServer.updateTools(req.tools);
-    await this.executeStep(session, req, () => {
+    await this.executeStep(session, req, (replayedCallIds) => {
       for (const tr of toolResults) {
         session.pendingTools.resolve(tr.toolCallId, tr.result);
       }
-      // Only cancel truly orphaned pending calls (not buffered late calls that will be replayed).
-      const bufferedIds = new Set(session.bufferedToolCalls.map((c) => c.callId));
-      if (session.pendingTools.hasPending && bufferedIds.size === 0) {
-        session.pendingTools.cancelAll("Tool call did not receive a result from OpenCode.");
+      // Cancel only truly orphaned pending calls, preserving late buffered calls that are about to be replayed.
+      if (session.pendingTools.hasPending) {
+        session.pendingTools.cancelExcept(replayedCallIds, "Tool call did not receive a result from OpenCode.");
       }
       return session.activePromptPromise ?? Promise.resolve();
     });
@@ -404,7 +426,7 @@ export class SessionManager {
   private async executeStep(
     session: LiveSession,
     req: RunTurnRequest,
-    startOrResume: () => Promise<void>,
+    startOrResume: (replayedCallIds: ReadonlySet<string>) => Promise<void>,
   ): Promise<void> {
     const converter = createStreamConverter();
     let calledTools = false;
@@ -472,9 +494,16 @@ export class SessionManager {
       session.activeStep = undefined;
       session.handle.client.cancel(session.agySessionId);
       // Retire the aborted session so stale history / partial assistant state is never reused.
-      void this.retire(session.opencodeSessionId);
+      void this.retireUnlocked(session.opencodeSessionId).catch(() => undefined);
       stepDone.reject(new Error("Request aborted"));
     };
+
+    if (req.signal.aborted) {
+      onAbort();
+      await stepDone.promise;
+      return;
+    }
+
     req.signal.addEventListener("abort", onAbort, { once: true });
 
     session.activeStep = {
@@ -482,17 +511,17 @@ export class SessionManager {
       onToolCall: handleToolCall,
     };
 
-    // Replay any updates or late parallel tool calls buffered after the previous step settled.
-    if (session.bufferedUpdates.length > 0) {
-      const updates = session.bufferedUpdates.splice(0);
-      for (const u of updates) handleUpdate(u);
-    }
-    if (session.bufferedToolCalls.length > 0) {
-      const calls = session.bufferedToolCalls.splice(0);
-      for (const c of calls) handleToolCall(c);
-    }
+    // Snapshot buffered updates/tool-calls BEFORE startOrResume so resumeWaitingTurn can
+    // preserve replayed call IDs while cancelling orphaned pending calls, and so batchMs <= 0
+    // cannot settle the step before startOrResume resolves incoming tool results.
+    const replayedUpdates = session.bufferedUpdates.splice(0);
+    const replayedCalls = session.bufferedToolCalls.splice(0);
+    const replayedCallIds = new Set(replayedCalls.map((c) => c.callId));
 
-    const promptPromise = startOrResume();
+    const promptPromise = startOrResume(replayedCallIds);
+
+    for (const u of replayedUpdates) handleUpdate(u);
+    for (const c of replayedCalls) handleToolCall(c);
     promptPromise.then(
       () => {
         if (!settled) {
@@ -533,6 +562,14 @@ export class SessionManager {
    * - Otherwise runs an isolated ephemeral `agy acp` session and closes it immediately after.
    */
   private async runBranchOrEphemeral(req: RunTurnRequest, isBranch: boolean): Promise<void> {
+    if (req.signal.aborted) {
+      throw new Error("Request aborted");
+    }
+
+    const profile = await this.resolveProfile();
+    const profileKey = profileIdentityKey(profile);
+    const systemHash = fingerprintSystemPrompt(req.prompt);
+
     const parent =
       isBranch && req.sourceSessionId ? this.live.get(this.key(req.sourceSessionId)) : undefined;
 
@@ -540,69 +577,92 @@ export class SessionManager {
       parent &&
       !parent.handle.client.isClosed &&
       parent.handle.client.supportsFork &&
-      !parent.pendingTools.hasPending
+      !parent.pendingTools.hasPending &&
+      !parent.activePromptPromise &&
+      parent.profileKey === profileKey &&
+      (systemHash === undefined || parent.history?.systemHash === systemHash)
     ) {
-      const forked = await parent.handle.client.forkSession({
-        sessionId: parent.agySessionId,
-        cwd: this.cwd,
-        mcpServers: [],
-      });
-      const converter = createStreamConverter();
-      parent.handle.listeners.set(forked.sessionId, (update) => {
-        for (const part of converter.pushUpdate(update)) {
-          req.emit(part);
-        }
-      });
-
+      let forked: { sessionId: string } | undefined;
+      parent.handle.refCount += 1;
       try {
-        await parent.handle.client.setConfigOption(forked.sessionId, "model", req.modelId);
-        if (req.effort) {
-          await parent.handle.client
-            .setConfigOption(forked.sessionId, "thought_level", req.effort)
-            .catch(() => undefined);
+        try {
+          forked = await parent.handle.client.forkSession({
+            sessionId: parent.agySessionId,
+            cwd: this.cwd,
+            mcpServers: [],
+          });
+        } catch {
+          forked = undefined;
         }
 
-        const lastIdx = Math.max(0, req.prompt.length - 1);
-        const blocks = appendTurnConstraints(convertPromptSliceToAcp(req.prompt, lastIdx), {
-          toolChoice: req.toolChoice,
-          responseFormat: req.responseFormat,
-        });
-        blocks.push({
-          type: "text",
-          text: "<turn_constraints>\nNo tools are available in this branch; respond directly with text only.\n</turn_constraints>",
-        });
+        if (forked) {
+          const forkedSid = forked.sessionId;
+          const converter = createStreamConverter();
+          parent.handle.listeners.set(forkedSid, (update) => {
+            for (const part of converter.pushUpdate(update)) {
+              req.emit(part);
+            }
+          });
 
-        const forkedResult = await new Promise<string>((resolve, reject) => {
-          const onAbort = () => {
-            parent.handle.client.cancel(forked.sessionId);
-            reject(new Error("Request aborted"));
-          };
-          req.signal.addEventListener("abort", onAbort, { once: true });
+          try {
+            await parent.handle.client.setConfigOption(forkedSid, "model", req.modelId);
+            if (req.effort) {
+              await parent.handle.client
+                .setConfigOption(forkedSid, "thought_level", req.effort)
+                .catch(() => undefined);
+            }
 
-          parent.handle.client
-            .prompt(forked.sessionId, blocks)
-            .then((res) => {
-              req.signal.removeEventListener("abort", onAbort);
-              resolve(res.stopReason);
-            })
-            .catch((err) => {
-              req.signal.removeEventListener("abort", onAbort);
-              reject(err);
+            const lastIdx = Math.max(0, req.prompt.length - 1);
+            const blocks = appendTurnConstraints(convertPromptSliceToAcp(req.prompt, lastIdx), {
+              toolChoice: req.toolChoice,
+              responseFormat: req.responseFormat,
             });
-        });
+            blocks.push({
+              type: "text",
+              text: "<turn_constraints>\nNo tools are available in this branch; respond directly with text only.\n</turn_constraints>",
+            });
 
-        for (const part of converter.finish(forkedResult, false)) {
-          req.emit(part);
+            const forkedResult = await new Promise<string>((resolve, reject) => {
+              if (req.signal.aborted) {
+                reject(new Error("Request aborted"));
+                return;
+              }
+              const onAbort = () => {
+                parent.handle.client.cancel(forkedSid);
+                reject(new Error("Request aborted"));
+              };
+              req.signal.addEventListener("abort", onAbort, { once: true });
+
+              parent.handle.client
+                .prompt(forkedSid, blocks)
+                .then((res) => {
+                  req.signal.removeEventListener("abort", onAbort);
+                  resolve(res.stopReason);
+                })
+                .catch((err) => {
+                  req.signal.removeEventListener("abort", onAbort);
+                  reject(err);
+                });
+            });
+
+            for (const part of converter.finish(forkedResult, false)) {
+              req.emit(part);
+            }
+            return;
+          } finally {
+            parent.handle.listeners.delete(forkedSid);
+            await parent.handle.client.closeSession(forkedSid).catch(() => undefined);
+          }
         }
       } finally {
-        parent.handle.listeners.delete(forked.sessionId);
-        await parent.handle.client.closeSession(forked.sessionId);
+        parent.handle.refCount -= 1;
+        if (parent.handle.refCount <= 0) {
+          parent.handle.client.close();
+        }
       }
-      return;
     }
 
     // Ephemeral one-shot session (e.g. title generation or compaction without live idle parent)
-    const profile = await this.resolveProfile();
     await ensureBridgeAgentFile(this.config.agentName, profile);
     const converter = createStreamConverter();
     let activeSid = "";
@@ -634,11 +694,33 @@ export class SessionManager {
         toolChoice: req.toolChoice,
         responseFormat: req.responseFormat,
       });
-      const res = await client.prompt(activeSid, blocks);
-      for (const part of converter.finish(res.stopReason, false)) {
+      const stopReason = await new Promise<string>((resolve, reject) => {
+        if (req.signal.aborted) {
+          reject(new Error("Request aborted"));
+          return;
+        }
+        const onAbort = () => {
+          client.cancel(activeSid);
+          reject(new Error("Request aborted"));
+        };
+        req.signal.addEventListener("abort", onAbort, { once: true });
+
+        client
+          .prompt(activeSid, blocks)
+          .then((res) => {
+            req.signal.removeEventListener("abort", onAbort);
+            resolve(res.stopReason);
+          })
+          .catch((err) => {
+            req.signal.removeEventListener("abort", onAbort);
+            reject(err);
+          });
+      });
+
+      for (const part of converter.finish(stopReason, false)) {
         req.emit(part);
       }
-      await client.closeSession(activeSid);
+      await client.closeSession(activeSid).catch(() => undefined);
     } finally {
       client.close();
     }

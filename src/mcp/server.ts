@@ -147,16 +147,30 @@ export class OpenCodeMcpServer {
         this.sseClients.delete(client);
         continue;
       }
-      client.write(frame);
+      try {
+        client.write(frame);
+      } catch {
+        this.sseClients.delete(client);
+      }
     }
   }
 
   async close(): Promise<void> {
+    this.pending.cancelAll("MCP server closed.");
     for (const client of this.sseClients) {
-      if (!client.writableEnded) client.end();
+      if (!client.writableEnded) {
+        try {
+          client.end();
+        } catch {
+          // Ignore broken pipe on teardown.
+        }
+      }
     }
     this.sseClients.clear();
-    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      this.server.close(() => resolve());
+      this.server.closeAllConnections?.();
+    });
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -180,6 +194,12 @@ export class OpenCodeMcpServer {
       return;
     }
 
+    if (req.method === "DELETE") {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
       chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
@@ -198,7 +218,8 @@ export class OpenCodeMcpServer {
       return;
     }
 
-    if (body.method === "notifications/initialized" || body.method === "notifications/roots/list_changed") {
+    // Any JSON-RPC notification (no id) receives 202 Accepted per MCP Streamable HTTP.
+    if (body.id === undefined) {
       res.writeHead(202);
       res.end();
       return;
@@ -237,9 +258,11 @@ export class OpenCodeMcpServer {
         result = {};
       }
 
+      if (res.writableEnded || res.destroyed) return;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? null, result }));
     } catch (err) {
+      if (res.writableEnded || res.destroyed) return;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({

@@ -216,3 +216,108 @@ describe("Hardening: buffering, locking, abort, client, retry, agent file", () =
     }
   });
 });
+
+describe("audit regression tests", () => {
+  test("PendingTools.cancelExcept preserves replayed buffered tool calls and cancels orphans", async () => {
+    const { PendingTools } = await import("../src/mcp/pending.js");
+    const pending = new PendingTools();
+    const calls: string[] = [];
+    pending.onToolCall((c) => calls.push(c.callId));
+
+    const p1 = pending.enqueue("read", { path: "a" });
+    const p2 = pending.enqueue("read", { path: "b" });
+    const p3 = pending.enqueue("read", { path: "c" });
+
+    // Resolve p1, keep p2 (buffered late call), cancel p3 (orphan)
+    pending.resolve(calls[0]!, { content: [{ type: "text", text: "ok-1" }] });
+    pending.cancelExcept(new Set([calls[1]!]), "Orphaned");
+
+    expect(await p1).toEqual({ content: [{ type: "text", text: "ok-1" }] });
+    expect(await p3).toEqual({ isError: true, content: [{ type: "text", text: "Orphaned" }] });
+    expect(pending.hasPendingId(calls[1]!)).toBe(true);
+
+    pending.resolve(calls[1]!, { content: [{ type: "text", text: "ok-2" }] });
+    expect(await p2).toEqual({ content: [{ type: "text", text: "ok-2" }] });
+  });
+
+  test("OpenCodeMcpServer.close cancels pending calls and terminates open SSE clients", async () => {
+    const { PendingTools } = await import("../src/mcp/pending.js");
+    const { OpenCodeMcpServer } = await import("../src/mcp/server.js");
+    const pending = new PendingTools();
+    const server = await OpenCodeMcpServer.start([{ name: "read", inputSchema: { type: "object" } }], pending);
+
+    // Open an SSE stream
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(server.endpointUrl, {
+      method: "GET",
+      headers: { Accept: "text/event-stream" },
+      signal: sseAbort.signal,
+    });
+    expect(sseRes.status).toBe(200);
+
+    // Enqueue a pending call
+    const pendingPromise = pending.enqueue("read", {});
+
+    // Close must not hang and must cancel the pending call
+    await server.close();
+    sseAbort.abort();
+    const res = await pendingPromise;
+    expect(res.isError).toBe(true);
+    expect(res.content[0]?.type === "text" ? res.content[0].text : "").toContain("closed");
+  });
+
+  test("AgyAcpClient replies -32601 to colliding numeric ID and string ID server->client requests", async () => {
+    const { AgyAcpClient } = await import("../src/acp/client.js");
+    const fs = await import("node:fs/promises");
+    const os = await import("node:os");
+    const path = await import("node:path");
+
+    const scriptPath = path.join(os.tmpdir(), `fake-agy-rpc-${Date.now()}.mjs`);
+    await fs.writeFile(
+      scriptPath,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const replies = [];
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    // Send colliding server->client request id:1 AND string id:"srv-1" BEFORE answering initialize id:1
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "fs/read_text_file", params: {} }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: "srv-1", method: "fs/write_text_file", params: {} }) + "\\n");
+    return;
+  }
+  if (msg.error && msg.error.code === -32601) {
+    replies.push(msg.id);
+    if (replies.includes(1) && replies.includes("srv-1")) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, agentCapabilities: {} } }) + "\\n");
+    }
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    try {
+      const client = await AgyAcpClient.start({
+        config: {
+          agyPath: scriptPath,
+          agentName: "opencode-bridge",
+          disableTelemetry: true,
+          idleTimeoutMs: 60_000,
+          toolCallBatchMs: 20,
+          compactionHeadroomTokens: 30_000,
+          maxMcpToolOutputChars: 8_000,
+          profiles: [],
+        },
+        profile: { id: "test", name: "Test", authMode: "oauth-personal" },
+        cwd: os.tmpdir(),
+        rpcTimeoutMs: 5_000,
+      });
+      expect(client.isClosed).toBe(false);
+      client.close();
+    } finally {
+      await fs.rm(scriptPath, { force: true });
+    }
+  });
+});

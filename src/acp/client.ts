@@ -49,6 +49,11 @@ export class AgyAcpClient {
     this.proc = proc;
     this.defaultRpcTimeoutMs = defaultRpcTimeoutMs;
 
+    // Guard against async EPIPE when the child exits mid-write.
+    proc.stdin.on("error", () => {
+      // Handled via proc error/exit listeners.
+    });
+
     // Continuously drain stderr so the OS pipe buffer never fills and deadlocks `agy acp`.
     proc.stderr.on("data", (chunk: Buffer) => {
       this.stderrTail += chunk.toString("utf8");
@@ -67,6 +72,25 @@ export class AgyAcpClient {
         return;
       }
 
+      // Server -> client JSON-RPC requests must be checked BEFORE this.pending because
+      // client and server IDs are independent namespaces in JSON-RPC 2.0 (both may start at 1).
+      // Client capabilities are {}, so reply with standard -32601 Method not found.
+      if (
+        typeof parsed.method === "string" &&
+        (typeof parsed.id === "number" || typeof parsed.id === "string")
+      ) {
+        try {
+          this.sendRaw({
+            jsonrpc: "2.0",
+            id: parsed.id,
+            error: { code: -32601, message: `Unsupported client RPC method: ${parsed.method}` },
+          });
+        } catch {
+          // Process already closed while draining buffered stdout.
+        }
+        return;
+      }
+
       if (typeof parsed.id === "number" && this.pending.has(parsed.id)) {
         const res = parsed as unknown as JsonRpcResponse;
         const entry = this.pending.get(res.id)!;
@@ -80,17 +104,6 @@ export class AgyAcpClient {
         } else {
           entry.resolve(res.result);
         }
-        return;
-      }
-
-      // Server -> client JSON-RPC requests are unsupported (clientCapabilities: {});
-      // reply with standard JSON-RPC -32601 Method not found rather than an empty object.
-      if (typeof parsed.id === "number" && typeof parsed.method === "string") {
-        this.sendRaw({
-          jsonrpc: "2.0",
-          id: parsed.id,
-          error: { code: -32601, message: `Unsupported client RPC method: ${parsed.method}` },
-        });
         return;
       }
 
@@ -142,6 +155,11 @@ export class AgyAcpClient {
     if (options.profile.appDataDir) args.push("--app-data-dir", options.profile.appDataDir);
 
     const env: NodeJS.ProcessEnv = { ...process.env };
+    if (options.profile.authMode === "oauth-personal") {
+      delete env.GEMINI_API_KEY;
+      delete env.GOOGLE_CLOUD_PROJECT;
+      delete env.GOOGLE_CLOUD_LOCATION;
+    }
     if (options.profile.authMode === "gemini-api-key" && options.profile.geminiApiKey) {
       env.GEMINI_API_KEY = options.profile.geminiApiKey;
     }
@@ -276,6 +294,25 @@ export class AgyAcpClient {
     if (this.closed) return;
     this.closed = true;
     this.rejectAllPending(new Error("agy acp client closed"));
-    this.proc.kill();
+    try {
+      this.proc.stdin.end();
+    } catch {
+      // Ignore if stdin is already closed.
+    }
+    try {
+      this.proc.kill("SIGTERM");
+    } catch {
+      return;
+    }
+    const killTimer = setTimeout(() => {
+      if (this.proc.exitCode === null && !this.proc.killed) {
+        try {
+          this.proc.kill("SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }
+    }, 2_000);
+    killTimer.unref();
   }
 }

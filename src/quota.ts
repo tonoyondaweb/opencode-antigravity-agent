@@ -89,11 +89,15 @@ export async function registerQuotaAdvertisement(
       },
       execute: async (rawInput: unknown) => {
         const input = (rawInput ?? {}) as { profileId?: string; refresh?: boolean };
+        const requestedProfile = typeof input.profileId === "string" && input.profileId.trim() ? input.profileId.trim() : undefined;
         const snapshots = await getAll({
-          profileId: typeof input.profileId === "string" && input.profileId.trim() ? input.profileId.trim() : undefined,
+          profileId: requestedProfile,
           refresh: input.refresh === true,
         });
-        const report = formatQuotaReport(snapshots);
+        const report =
+          requestedProfile && snapshots.length === 0 && config.profiles.length > 0
+            ? `Unknown Antigravity profile "${requestedProfile}". Available profiles: ${config.profiles.map((p) => p.id).join(", ")}.`
+            : formatQuotaReport(snapshots);
         return {
           content: report,
           metadata: {
@@ -112,17 +116,15 @@ export async function registerQuotaAdvertisement(
       execute: async (invocation) => {
         const promptRecord = invocation.prompt as unknown as { text?: unknown };
         const rawText = typeof promptRecord.text === "string" ? promptRecord.text.trim() : "";
-        const tokens = rawText.split(/\s+/).filter(Boolean);
-        const lastToken = tokens[tokens.length - 1] ?? "";
-        const argText =
-          !lastToken || lastToken.startsWith("/") || lastToken.toLowerCase().includes("antigravity-quota")
-            ? ""
-            : lastToken;
+        const argText = rawText.replace(/^\/?antigravity-quota\b/i, "").trim();
         const snapshots = await getAll({
           profileId: argText || undefined,
           refresh: true,
         });
-        const report = formatQuotaReport(snapshots);
+        const report =
+          argText && snapshots.length === 0 && config.profiles.length > 0
+            ? `Unknown Antigravity profile "${argText}". Available profiles: ${config.profiles.map((p) => p.id).join(", ")}.`
+            : formatQuotaReport(snapshots);
         await ctx.session.synthetic({
           sessionID: invocation.sessionID,
           text: report,

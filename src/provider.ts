@@ -15,9 +15,21 @@ interface StoredCatalog {
   readonly models: readonly ProbedModel[];
 }
 
-function catalogStorageKey(profile: ProfileConfig): string {
-  const scope = profile.geminiDir ?? profile.authMode;
-  return `catalog:${profile.id}:${scope}`;
+function connectionIdOf(connection?: ConnectionInfo): string | undefined {
+  return connection && "id" in connection && typeof connection.id === "string" ? connection.id : undefined;
+}
+
+function catalogStorageKey(profile: ProfileConfig, connectionId?: string): string {
+  const parts = [
+    profile.id,
+    profile.authMode,
+    profile.geminiDir ?? "",
+    profile.appDataDir ?? "",
+    profile.gcpProject ?? "",
+    profile.gcpLocation ?? "",
+    connectionId ?? "",
+  ];
+  return `catalog:${parts.join(":")}`;
 }
 
 function toJsonCatalog(models: readonly ProbedModel[]) {
@@ -70,10 +82,19 @@ async function probeWithTimeout(
   cwd: string,
   timeoutMs = 15_000,
 ): Promise<readonly ProbedModel[]> {
-  return Promise.race([
-    probeProfile(config, profile, cwd).then((p) => p.models),
-    new Promise<readonly ProbedModel[]>((resolve) => setTimeout(() => resolve([]), timeoutMs)),
-  ]).catch(() => []);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      probeProfile(config, profile, cwd).then((p) => p.models),
+      new Promise<readonly ProbedModel[]>((resolve) => {
+        timer = setTimeout(() => resolve([]), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return [];
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function registerProfileProvider(
@@ -84,7 +105,8 @@ export async function registerProfileProvider(
 ): Promise<{ readonly refresh: () => Promise<void> }> {
   const providerID = profileProviderId(baseProfile);
   let active = await resolveActive();
-  const saved = (await ctx.storage.get(catalogStorageKey(active.profile))) as StoredCatalog | undefined;
+  const initialKey = catalogStorageKey(active.profile, connectionIdOf(active.connection));
+  const saved = (await ctx.storage.get(initialKey)) as StoredCatalog | undefined;
   let models: readonly ProbedModel[] = saved?.models ?? [];
   let sourceConnection: ConnectionInfo | undefined = active.connection;
 
@@ -93,7 +115,7 @@ export async function registerProfileProvider(
     const discovered = await probeWithTimeout(config, active.profile, ctx.location.directory);
     if (discovered.length > 0) {
       models = discovered;
-      await ctx.storage.set(catalogStorageKey(active.profile), toJsonCatalog(models));
+      await ctx.storage.set(initialKey, toJsonCatalog(models));
     }
   }
 
@@ -111,23 +133,28 @@ export async function registerProfileProvider(
     });
   });
 
+  let refreshGen = 0;
+
   const refresh = async (): Promise<void> => {
+    const gen = ++refreshGen;
     const next = await resolveActive();
-    const prevKey = catalogStorageKey(active.profile);
-    const nextKey = catalogStorageKey(next.profile);
+    if (gen !== refreshGen) return;
+
+    const prevKey = catalogStorageKey(active.profile, connectionIdOf(active.connection));
+    const nextKey = catalogStorageKey(next.profile, connectionIdOf(next.connection));
     active = next;
     sourceConnection = next.connection;
 
-    // Immediately show cached catalog for the newly active account if we already have it.
+    // Immediately switch to the newly active account's cached catalog (or clear stale models).
     if (nextKey !== prevKey) {
       const cached = (await ctx.storage.get(nextKey)) as StoredCatalog | undefined;
-      if (cached?.models && cached.models.length > 0) {
-        models = cached.models;
-        await ctx.provider.reload();
-      }
+      if (gen !== refreshGen) return;
+      models = cached?.models && cached.models.length > 0 ? cached.models : [];
+      await ctx.provider.reload();
     }
 
     const discovered = await probeWithTimeout(config, next.profile, ctx.location.directory);
+    if (gen !== refreshGen) return;
     if (discovered.length === 0) return;
     if (nextKey === prevKey && JSON.stringify(discovered) === JSON.stringify(models)) return;
     models = discovered;
@@ -137,7 +164,7 @@ export async function registerProfileProvider(
 
   // Warm cache: refresh asynchronously in the background without blocking startup.
   if (saved?.models && saved.models.length > 0) {
-    void refresh();
+    void refresh().catch(() => undefined);
   }
 
   return { refresh };

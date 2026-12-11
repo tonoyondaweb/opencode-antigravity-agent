@@ -44,6 +44,9 @@ async function startAgyLoginFlow(
     stdio: ["pipe", "pipe", "pipe"],
     env: process.env,
   });
+  proc.stdin.on("error", () => {
+    // Handled via proc error/close listeners.
+  });
 
   const url = await new Promise<string>((resolve, reject) => {
     let buffer = "";
@@ -59,11 +62,12 @@ async function startAgyLoginFlow(
     const check = (chunk: Buffer) => {
       if (settled) return;
       buffer += chunk.toString("utf8");
-      const match = buffer.match(/https:\/\/accounts\.google\.com\/o\/oauth2\/auth\S+/);
+      // Wait for trailing whitespace/newline so URLs split across stdout chunks aren't truncated.
+      const match = buffer.match(/(https:\/\/accounts\.google\.com\/o\/oauth2\/auth\S+)\s/);
       if (match) {
         settled = true;
         clearTimeout(timer);
-        resolve(match[0]);
+        resolve(match[1]!);
       }
     };
 
@@ -77,7 +81,7 @@ async function startAgyLoginFlow(
       reject(err);
     });
 
-    proc.once("exit", (code) => {
+    proc.once("close", (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -87,15 +91,36 @@ async function startAgyLoginFlow(
 
   const submitCode = (code: string): Promise<void> =>
     new Promise<void>((resolve, reject) => {
+      if (proc.exitCode !== null || proc.killed) {
+        reject(new Error("agy acp --login process already exited before code submission."));
+        return;
+      }
+
       let output = "";
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        proc.kill();
+        reject(new Error("Timed out waiting for `agy acp --login` to complete OAuth exchange."));
+      }, 30_000);
+
       const onData = (chunk: Buffer) => {
         output += chunk.toString("utf8");
       };
       proc.stdout.on("data", onData);
       proc.stderr.on("data", onData);
 
-      proc.once("error", reject);
-      proc.once("exit", (exitCode) => {
+      proc.once("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+      proc.once("close", (exitCode) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         if (exitCode === 0) {
           resolve();
         } else {

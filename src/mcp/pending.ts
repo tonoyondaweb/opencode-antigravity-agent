@@ -65,6 +65,17 @@ export class PendingTools {
     return true;
   }
 
+  cancelExcept(keepIds: ReadonlySet<string>, reason = "Cancelled by user."): void {
+    for (const [id, entry] of this.entries) {
+      if (keepIds.has(id)) continue;
+      this.entries.delete(id);
+      entry.deferred.resolve({
+        isError: true,
+        content: [{ type: "text", text: reason }],
+      });
+    }
+  }
+
   cancelAll(reason = "Cancelled by user."): void {
     for (const entry of this.entries.values()) {
       entry.deferred.resolve({

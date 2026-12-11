@@ -77,7 +77,8 @@ export function parseAgyUsageJson(
 
   const trimmed = rawStdout.trim();
   const jsonStart = trimmed.indexOf("{");
-  if (jsonStart < 0) {
+  const jsonEnd = trimmed.lastIndexOf("}");
+  if (jsonStart < 0 || jsonEnd < jsonStart) {
     return {
       profileId: profile.id,
       providerId,
@@ -91,9 +92,12 @@ export function parseAgyUsageJson(
     };
   }
 
-  let parsed: RawAgyUsageOutput;
+  let parsed: RawAgyUsageOutput & { error?: unknown; message?: unknown };
   try {
-    parsed = JSON.parse(trimmed.slice(jsonStart)) as RawAgyUsageOutput;
+    parsed = JSON.parse(trimmed.slice(jsonStart, jsonEnd + 1)) as RawAgyUsageOutput & {
+      error?: unknown;
+      message?: unknown;
+    };
   } catch (err) {
     return {
       profileId: profile.id,
@@ -105,6 +109,26 @@ export function parseAgyUsageJson(
       fetchedAt,
       groups: [],
       error: `Failed to parse agy usage JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (typeof parsed.status === "string" && !["ok", "success"].includes(parsed.status.toLowerCase())) {
+    const errMsg =
+      typeof parsed.error === "string"
+        ? parsed.error
+        : typeof parsed.message === "string"
+          ? parsed.message
+          : `agy usage returned status="${parsed.status}"`;
+    return {
+      profileId: profile.id,
+      providerId,
+      profileName: profile.name,
+      accountScope,
+      authMode: profile.authMode,
+      status: "error",
+      fetchedAt,
+      groups: [],
+      error: errMsg,
     };
   }
 
@@ -182,8 +206,17 @@ export async function fetchProfileQuota(
     await fs.symlink(sourceConfig, path.join(tmpGemini, "config")).catch(() => undefined);
 
     const output = await new Promise<{ stdout: string; stderr: string; exitCode: number | null }>((resolve, reject) => {
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome };
+      delete env.XDG_CONFIG_HOME;
+      delete env.XDG_DATA_HOME;
+      delete env.XDG_STATE_HOME;
+      delete env.XDG_CACHE_HOME;
+      delete env.GEMINI_API_KEY;
+      delete env.GOOGLE_CLOUD_PROJECT;
+      delete env.GOOGLE_CLOUD_LOCATION;
+
       const proc = spawn(config.agyPath, ["usage", "--json"], {
-        env: { ...process.env, HOME: tmpHome },
+        env,
         stdio: ["ignore", "pipe", "pipe"],
       });
 
@@ -194,7 +227,21 @@ export async function fetchProfileQuota(
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        proc.kill();
+        try {
+          proc.kill("SIGTERM");
+        } catch {
+          // Ignore if already exited.
+        }
+        const killTimer = setTimeout(() => {
+          if (proc.exitCode === null && !proc.killed) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // Ignore.
+            }
+          }
+        }, 1_000);
+        killTimer.unref();
         reject(new Error(`Timed out after ${timeoutMs}ms waiting for agy usage --json`));
       }, timeoutMs);
 
@@ -212,7 +259,8 @@ export async function fetchProfileQuota(
         reject(err);
       });
 
-      proc.once("exit", (exitCode) => {
+      // Use "close" rather than "exit" so all buffered stdout/stderr chunks flush before resolving.
+      proc.once("close", (exitCode) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);

@@ -53,10 +53,12 @@ export default Plugin.define({
             if (!integrationID) continue;
             const refresh = refreshers.get(integrationID);
             if (refresh) {
-              // Retire live sessions bound to the previous account, then re-probe models & quota for the new active account.
-              await Promise.all([...managers.values()].map((m) => m.closeAll()));
-              void refresh();
               const matched = config.profiles.find((p) => profileProviderId(p) === integrationID);
+              if (matched) {
+                // Retire live sessions bound to the previous account for this profile only.
+                await managers.get(matched.id)?.closeAll();
+              }
+              void refresh().catch(() => undefined);
               if (matched) {
                 void quotaService.getForProfile(matched, { refresh: true }).catch(() => undefined);
               }

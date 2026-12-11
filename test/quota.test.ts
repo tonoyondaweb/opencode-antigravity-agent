@@ -129,3 +129,38 @@ describe("Quota parsing & per-account isolation", () => {
     expect(bad.groups.length).toBe(0);
   });
 });
+
+describe("parseAgyUsageJson regressions", () => {
+  test("reports status=error when agy usage JSON has non-ok status", () => {
+    const profile: ProfileConfig = {
+      id: "business",
+      name: "Antigravity (Business)",
+      authMode: "oauth-personal",
+      geminiDir: "/tmp/test-business",
+      appDataDir: "antigravity-acp",
+    };
+    const snap = parseAgyUsageJson(
+      JSON.stringify({ status: "error", message: "Not authenticated" }),
+      profile,
+      12345,
+    );
+    expect(snap.status).toBe("error");
+    expect(snap.error).toContain("Not authenticated");
+  });
+
+  test("ignores leading log lines and trailing text around JSON", () => {
+    const profile: ProfileConfig = {
+      id: "business",
+      name: "Antigravity (Business)",
+      authMode: "oauth-personal",
+      geminiDir: "/tmp/test-business",
+      appDataDir: "antigravity-acp",
+    };
+    const snap = parseAgyUsageJson(
+      'INFO starting\n{"status":"ok","command":{"data":{"groups":[]}}}\nDONE',
+      profile,
+      12345,
+    );
+    expect(snap.status).toBe("ok");
+  });
+});
