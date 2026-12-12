@@ -14,10 +14,13 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./gui-experimental": "./dist/gui.cjs"
+    "./rpc": {
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js"
+    }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && cp src/gui.cjs dist/gui.cjs",
+    "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

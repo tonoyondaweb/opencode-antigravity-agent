@@ -29,6 +29,9 @@ function makeFakeLiveSession(
         isClosed: false,
         supportsFork: true,
         supportsResume: true,
+        cancel: (id: string) => {
+          closedLog.push(`cancel:${id}`);
+        },
         closeSession: async (id: string) => {
           closedLog.push(`closeSession:${id}`);
         },
@@ -189,5 +192,69 @@ describe("SessionManager eviction and binding lifecycle", () => {
     expect(closed).toContain("closeSession:agy_ses_1");
     // Evicted session's binding is preserved so it can resume cleanly next turn
     expect((await store.get("default", "ses_1"))?.agySessionId).toBe("agy_ses_1");
+  });
+
+  test("markIdle cancels and retires sessions with orphaned pending tools immediately (no zombie leak)", async () => {
+    const store = createMemorySessionBindingStore();
+    const profile = makeProfile("default");
+    const config = resolvePluginConfig({ idleTimeoutMs: 60_000, maxResidentSessions: 6 });
+    const manager = new SessionManager(config, profile, "/tmp", undefined, store);
+    const closed: string[] = [];
+
+    await store.set("default", {
+      version: 1,
+      opencodeSessionId: "ses_zombie",
+      agySessionId: "agy_zombie",
+      profileKey: "default::oauth-personal::",
+      cwd: "/tmp",
+      history: { groups: [] },
+      updatedAt: 1000,
+    });
+
+    const fake = makeFakeLiveSession("ses_zombie", "agy_zombie", 100, closed);
+    const toolPromise = fake.pendingTools.enqueue("execute", { code: "return 1;" });
+    expect(fake.pendingTools.hasPending).toBe(true);
+
+    const live = (manager as unknown as { live: Map<string, unknown> }).live;
+    live.set("default::ses_zombie", fake);
+
+    manager.markIdle("ses_zombie");
+    const toolResult = await toolPromise;
+    expect(toolResult.isError).toBe(true);
+
+    // Wait briefly for the locked retirement inside markIdle to finish
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(live.has("default::ses_zombie")).toBe(false);
+    expect(closed).toContain("cancel:agy_zombie");
+    expect(closed).toContain("closeSession:agy_zombie");
+    expect(closed).toContain("closeClient:agy_zombie");
+    expect(closed).toContain("closeMcp:agy_zombie");
+    // Corrupt mid-turn binding is dropped so it cannot be resumed in a dirty state
+    expect(await store.get("default", "ses_zombie")).toBeUndefined();
+  });
+
+  test("markIdle does not disturb an actively streaming session", async () => {
+    const profile = makeProfile("default");
+    const config = resolvePluginConfig({ idleTimeoutMs: 60_000, maxResidentSessions: 6 });
+    const manager = new SessionManager(config, profile, "/tmp");
+    const closed: string[] = [];
+    const fake = makeFakeLiveSession("ses_streaming", "agy_streaming", 100, closed, {
+      activeStep: { onUpdate: () => undefined, onToolCall: () => undefined },
+    });
+    const toolPromise = fake.pendingTools.enqueue("execute", { code: "return 1;" });
+
+    const live = (manager as unknown as { live: Map<string, unknown> }).live;
+    live.set("default::ses_streaming", fake);
+
+    manager.markIdle("ses_streaming");
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(live.has("default::ses_streaming")).toBe(true);
+    expect(fake.pendingTools.hasPending).toBe(true);
+    expect(closed).toEqual([]);
+
+    fake.pendingTools.cancelAll("cleanup");
+    await toolPromise;
   });
 });

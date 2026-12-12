@@ -43,13 +43,34 @@ export default Plugin.define({
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
-          types: ["session.deleted", "credential.switched", "credential.updated"],
+          types: [
+            "session.deleted",
+            "session.idle",
+            "session.execution.interrupted",
+            "session.execution.failed",
+            "credential.switched",
+            "credential.updated",
+          ],
         })) {
           if (abortEvents.signal.aborted) break;
           if (event.type === "session.deleted") {
             const sessionID = (event.data as { sessionID?: string } | undefined)?.sessionID;
             if (!sessionID) continue;
             await Promise.all([...managers.values()].map((m) => m.retire(sessionID, { dropBinding: true })));
+          } else if (event.type === "session.idle") {
+            // Keep quota warm after completed turns (throttled & non-blocking).
+            quotaService.refreshInBackground();
+          } else if (
+            event.type === "session.execution.interrupted" ||
+            event.type === "session.execution.failed"
+          ) {
+            // `experimental.idle` does not run after interruption or failure; notify managers
+            // so any paused `PendingTools` / in-flight `agy acp` turn is cancelled and reaped immediately.
+            const sessionID = (event.data as { sessionID?: string } | undefined)?.sessionID;
+            if (!sessionID) continue;
+            for (const m of managers.values()) {
+              m.markIdle(sessionID);
+            }
           } else {
             const integrationID = (event.data as { integrationID?: string } | undefined)?.integrationID;
             if (!integrationID) continue;
@@ -66,7 +87,10 @@ export default Plugin.define({
               }
               void refresh().catch(() => undefined);
               if (matched) {
-                void quotaService.getForProfile(matched, { refresh: true }).catch(() => undefined);
+                void quotaService
+                  .getForProfile(matched, { refresh: true })
+                  .then(() => quotaService.notifyUpdated(matched.id))
+                  .catch(() => undefined);
               }
             }
           }
@@ -78,6 +102,7 @@ export default Plugin.define({
 
     return async () => {
       abortEvents.abort();
+      await quotaService.dispose();
       await Promise.all([...managers.values()].map((m) => m.closeAll()));
     };
   },
@@ -93,6 +118,12 @@ export {
   parseAgyUsageJson,
   quotaAccountScope,
 } from "./acp/quota.js";
+export {
+  AntigravityQuotaRpc,
+  type AntigravityQuotaListInput,
+  type AntigravityQuotaListOutput,
+  type AntigravityQuotaUpdatedEvent,
+} from "./rpc.js";
 export { OpenCodeMcpServer } from "./mcp/server.js";
 export { PendingTools } from "./mcp/pending.js";
 export { decideSync } from "./sync/decide.js";

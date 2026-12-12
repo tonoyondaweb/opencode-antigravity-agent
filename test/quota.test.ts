@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { parseAgyUsageJson } from "../src/acp/quota.js";
+import { parseAgyUsageJson, type ProfileQuotaSnapshot } from "../src/acp/quota.js";
 import { resolvePluginConfig, type ProfileConfig } from "../src/config.js";
+import { registerQuotaAdvertisement } from "../src/quota.js";
 
 const businessProfile: ProfileConfig = {
   id: "business",
@@ -162,5 +163,135 @@ describe("parseAgyUsageJson regressions", () => {
       12345,
     );
     expect(snap.status).toBe("ok");
+  });
+});
+
+describe("QuotaService SWR and singleflight deduplication", () => {
+  function createMockCtx() {
+    const store = new Map<string, unknown>();
+    const emitted: Array<{ name: string; payload: unknown }> = [];
+    return {
+      store,
+      emitted,
+      ctx: {
+        storage: {
+          get: async (k: string) => store.get(k),
+          set: async (k: string, v: unknown) => {
+            store.set(k, v);
+          },
+        },
+        tool: { transform: async () => undefined },
+        command: { transform: async () => undefined },
+        rpc: {
+          register: async (_def: unknown, _handlers: unknown) => ({
+            events: {
+              emit: async (name: string, payload: unknown) => {
+                emitted.push({ name, payload });
+              },
+            },
+            dispose: async () => undefined,
+          }),
+        },
+      } as never,
+    };
+  }
+
+  test("returns stale cached snapshot immediately and refreshes once in background", async () => {
+    const { ctx, emitted } = createMockCtx();
+    let clock = 1_000_000;
+    let fetchCalls = 0;
+    let resolveSecond!: (snap: ProfileQuotaSnapshot) => void;
+
+    const config = {
+      ...resolvePluginConfig({}),
+      profiles: [businessProfile],
+    };
+
+    const service = await registerQuotaAdvertisement(
+      ctx,
+      config,
+      async (p) => p,
+      {
+        now: () => clock,
+        ttlMs: 60_000,
+        prewarmDelayMs: null,
+        fetchQuota: async (_cfg, prof) => {
+          fetchCalls += 1;
+          if (fetchCalls === 1) {
+            return parseAgyUsageJson(sampleUsageJson, prof, clock);
+          }
+          return new Promise<ProfileQuotaSnapshot>((resolve) => {
+            resolveSecond = resolve;
+          });
+        },
+      },
+    );
+
+    // Cold fetch populates cache
+    const first = await service.getForProfile(businessProfile);
+    expect(first.fetchedAt).toBe(1_000_000);
+    expect(fetchCalls).toBe(1);
+
+    // Advance past TTL -> stale-while-revalidate returns cached immediately
+    clock += 120_000;
+    const staleImmediate = await service.getForProfile(businessProfile);
+    expect(staleImmediate.fetchedAt).toBe(1_000_000);
+    expect(fetchCalls).toBe(2);
+
+    // Concurrent calls while background refresh is running must NOT spawn another fetch
+    const secondConcurrent = await service.getForProfile(businessProfile);
+    expect(secondConcurrent.fetchedAt).toBe(1_000_000);
+    expect(fetchCalls).toBe(2);
+
+    // Finish background refresh -> updates cache and emits updated event
+    const updatedSnap = parseAgyUsageJson(sampleUsageJson, businessProfile, clock);
+    resolveSecond(updatedSnap);
+    await new Promise((r) => setTimeout(r, 10));
+
+    const fresh = await service.getForProfile(businessProfile);
+    expect(fresh.fetchedAt).toBe(1_120_000);
+    expect(fetchCalls).toBe(2);
+    expect(emitted.length).toBe(1);
+    expect(emitted[0]?.name).toBe("updated");
+
+    await service.dispose();
+  });
+
+  test("deduplicates concurrent explicit refresh calls via singleflight", async () => {
+    const { ctx } = createMockCtx();
+    let fetchCalls = 0;
+    let release!: (snap: ProfileQuotaSnapshot) => void;
+
+    const config = {
+      ...resolvePluginConfig({}),
+      profiles: [businessProfile],
+    };
+
+    const service = await registerQuotaAdvertisement(
+      ctx,
+      config,
+      async (p) => p,
+      {
+        prewarmDelayMs: null,
+        fetchQuota: async () => {
+          fetchCalls += 1;
+          return new Promise<ProfileQuotaSnapshot>((resolve) => {
+            release = resolve;
+          });
+        },
+      },
+    );
+
+    const p1 = service.getForProfile(businessProfile, { refresh: true });
+    const p2 = service.getForProfile(businessProfile, { refresh: true });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(fetchCalls).toBe(1);
+
+    release(parseAgyUsageJson(sampleUsageJson, businessProfile, 2_000_000));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.fetchedAt).toBe(2_000_000);
+    expect(r2.fetchedAt).toBe(2_000_000);
+
+    await service.dispose();
   });
 });

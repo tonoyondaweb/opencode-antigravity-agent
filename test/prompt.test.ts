@@ -125,4 +125,65 @@ describe("convertPromptSliceToAcp", () => {
     expect(results[0]!.toolCallId).toBe("tc_1");
     expect(extractSystemUpdatesAfterTrailingTools(prompt)).toEqual(["Tab switched to docs"]);
   });
+
+  test("extractTrailingToolResults skips OpenCode role:'user' <system-update> notices (trailing & interleaved) without skipping real user messages", () => {
+    const promptWithUserSysUpdate: LanguageModelV3Prompt = [
+      { role: "system", content: "Base" },
+      userMsg("Run two tools"),
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "tc_1", toolName: "execute", input: {} },
+          { type: "tool-call", toolCallId: "tc_2", toolName: "execute", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "tc_1", toolName: "execute", output: { type: "text", value: "first" } }],
+      },
+      userMsg("<system-update>\nCode Mode catalog updated: browser removed\n</system-update>"),
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "tc_2", toolName: "execute", output: { type: "text", value: "second" } }],
+      },
+      userMsg("<system-update>\nCode Mode catalog updated: browser added\n</system-update>"),
+    ];
+
+    const results = extractTrailingToolResults(promptWithUserSysUpdate);
+    expect(results.map((r) => r.toolCallId)).toEqual(["tc_1", "tc_2"]);
+    expect(extractSystemUpdatesAfterTrailingTools(promptWithUserSysUpdate)).toEqual([
+      "Code Mode catalog updated: browser removed",
+      "Code Mode catalog updated: browser added",
+    ]);
+
+    // A genuine user interruption mentioning <system-update> MUST still return [] so we cancel & rotate.
+    const interruptedPrompt: LanguageModelV3Prompt = [
+      { role: "system", content: "Base" },
+      userMsg("Run tool"),
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "tc_1", toolName: "execute", input: {} }],
+      },
+      toolMsg("execute", "ok"),
+      userMsg("Stop! Why did <system-update>foo</system-update> happen?"),
+    ];
+    expect(extractTrailingToolResults(interruptedPrompt)).toEqual([]);
+  });
+
+  test("convertPromptSliceToAcp forwards role:'user' <system-update> cleanly without double-wrapping", () => {
+    const prompt: LanguageModelV3Prompt = [
+      { role: "system", content: "Base system prompt" },
+      userMsg("Turn 1"),
+      assistantMsg("Reply 1"),
+      userMsg("<system-update>\nCode Mode catalog updated.\n</system-update>"),
+      userMsg("Turn 2"),
+    ];
+
+    expect(extractSystemUpdatesSince(prompt, 3)).toEqual(["Code Mode catalog updated."]);
+    const blocks = convertPromptSliceToAcp(prompt, 3);
+    expect(blocks).toEqual([
+      { type: "text", text: "<system-update>\nCode Mode catalog updated.\n</system-update>" },
+      { type: "text", text: "Turn 2" },
+    ]);
+  });
 });

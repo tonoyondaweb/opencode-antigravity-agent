@@ -70,6 +70,9 @@ interface LiveSession {
   currentEffort?: string;
   history?: SessionHistoryRecord;
   lastUsedTokens?: number;
+  turnSteps?: number;
+  turnEmittedOutputTokens?: number;
+  turnEmittedReasoningTokens?: number;
   lastActiveAt: number;
   activePromptPromise?: Promise<AcpPromptResult | undefined>;
   activeStep?: ActiveStepHooks;
@@ -219,13 +222,29 @@ export class SessionManager {
   markIdle(opencodeSessionId: string): void {
     const k = this.key(opencodeSessionId);
     const session = this.live.get(k);
-    if (!session || session.activeStep || session.pendingTools.hasPending) return;
+    if (!session || session.activeStep) return;
+
+    // If OpenCode transitions the session to idle while pending tool calls or an active prompt
+    // remain unresolved in `agy acp`, that turn was interrupted/abandoned. Cancel and retire
+    // immediately so the worker subprocess cannot leak indefinitely as an un-reapable zombie.
+    if (session.pendingTools.hasPending || session.activePromptPromise) {
+      this.clearIdleTimer(session);
+      void this.withSessionLock(k, async () => {
+        if (this.live.get(k) !== session || session.activeStep) return;
+        if (!session.pendingTools.hasPending && !session.activePromptPromise) return;
+        session.pendingTools.cancelAll("Session became idle with unresolved tool calls.");
+        session.handle.client.cancel(session.agySessionId);
+        await this.retireUnlocked(opencodeSessionId, true);
+      }).catch(() => undefined);
+      return;
+    }
+
     this.clearIdleTimer(session);
     if (this.config.idleTimeoutMs <= 0) return;
     session.idleTimer = setTimeout(() => {
       void this.withSessionLock(k, async () => {
         if (this.live.get(k) !== session) return;
-        if (session.activeStep || session.pendingTools.hasPending) return;
+        if (session.activeStep || session.pendingTools.hasPending || session.activePromptPromise) return;
         await this.retireUnlocked(opencodeSessionId, false);
       }).catch(() => undefined);
     }, this.config.idleTimeoutMs);
@@ -344,6 +363,10 @@ export class SessionManager {
         responseFormat: req.responseFormat,
       },
     );
+
+    session.turnSteps = 0;
+    session.turnEmittedOutputTokens = 0;
+    session.turnEmittedReasoningTokens = 0;
 
     await this.executeStep(session, req, () => {
       session!.activePromptPromise = session!.handle.client.prompt(session!.agySessionId, blocks);
@@ -646,7 +669,12 @@ export class SessionManager {
     req: RunTurnRequest,
     startOrResume: (replayedCallIds: ReadonlySet<string>) => Promise<AcpPromptResult | undefined>,
   ): Promise<void> {
-    const converter = createStreamConverter({ initialUsedTokens: session.lastUsedTokens });
+    const converter = createStreamConverter({
+      initialUsedTokens: session.lastUsedTokens,
+      priorTurnSteps: session.turnSteps,
+      priorTurnOutputTokens: session.turnEmittedOutputTokens,
+      priorTurnReasoningTokens: session.turnEmittedReasoningTokens,
+    });
     let calledTools = false;
     let settled = false;
     let batchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -766,8 +794,23 @@ export class SessionManager {
 
     try {
       const completion = await stepDone.promise;
-      for (const part of converter.finish(completion.stopReason, calledTools, completion.usage)) {
+      const finishParts = converter.finish(completion.stopReason, calledTools, completion.usage);
+      for (const part of finishParts) {
         req.emit(part);
+      }
+      const finishPart = finishParts.find((p) => p.type === "finish");
+      if (calledTools) {
+        session.turnSteps = (session.turnSteps ?? 0) + 1;
+        if (finishPart && finishPart.type === "finish") {
+          session.turnEmittedOutputTokens =
+            (session.turnEmittedOutputTokens ?? 0) + (finishPart.usage.outputTokens.total ?? 0);
+          session.turnEmittedReasoningTokens =
+            (session.turnEmittedReasoningTokens ?? 0) + (finishPart.usage.outputTokens.reasoning ?? 0);
+        }
+      } else {
+        session.turnSteps = 0;
+        session.turnEmittedOutputTokens = 0;
+        session.turnEmittedReasoningTokens = 0;
       }
       const latestUsed = converter.getLatestUsedTokens();
       if (latestUsed > 0) {

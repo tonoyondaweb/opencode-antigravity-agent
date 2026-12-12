@@ -135,4 +135,30 @@ describe("SyncDecision", () => {
     expect(fingerprintSystemPrompt(turn2)).toBe(record.systemHash);
     expect(decideSync(turn2, record)).toEqual({ kind: "continue", start: 4 });
   });
+
+  test("ignores OpenCode role:'user' <system-update> notices in fingerprintPrompt so adjacent user groups stay intact", () => {
+    const turn1: LanguageModelV3Prompt = [
+      { role: "system", content: "Base system prompt" },
+      userMsg("hello"),
+    ];
+    const record = {
+      groups: fingerprintPrompt(turn1),
+      systemHash: fingerprintSystemPrompt(turn1),
+      expectingAssistantReply: true,
+    };
+
+    // Even when a role:'user' <system-update> is inserted right after user("hello") or before user("follow up"),
+    // prefix matching remains intact and decideSync returns "continue" pointing at user("follow up").
+    const turn2: LanguageModelV3Prompt = [
+      { role: "system", content: "Base system prompt" },
+      userMsg("hello"),
+      userMsg("<system-update>\nCode Mode catalog updated\n</system-update>"),
+      assistantMsg("hi"),
+      userMsg("<system-update>\nTab switched\n</system-update>"),
+      userMsg("follow up"),
+    ];
+
+    expect(fingerprintSystemPrompt(turn2)).toBe(record.systemHash);
+    expect(decideSync(turn2, record)).toEqual({ kind: "continue", start: 5 });
+  });
 });

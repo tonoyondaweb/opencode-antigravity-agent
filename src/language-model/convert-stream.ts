@@ -6,6 +6,12 @@ const QUOTA_PATTERN = /^⚠\s*(?:Individual quota reached|Quota exceeded|Rate li
 
 export interface StreamConverterOptions {
   readonly initialUsedTokens?: number;
+  /** Number of prior steps already emitted in the same active `session/prompt` turn. */
+  readonly priorTurnSteps?: number;
+  /** Total output tokens already emitted across prior steps of the same active `session/prompt` turn. */
+  readonly priorTurnOutputTokens?: number;
+  /** Reasoning tokens already emitted across prior steps of the same active `session/prompt` turn. */
+  readonly priorTurnReasoningTokens?: number;
 }
 
 export interface StreamConverterState {
@@ -27,10 +33,24 @@ export function createStreamConverter(options?: StreamConverterOptions): StreamC
   let textId: string | undefined;
   let reasoningId: string | undefined;
   let seq = 0;
-  let usedTokens =
+  const initialUsedTokens =
     typeof options?.initialUsedTokens === "number" && options.initialUsedTokens > 0
       ? options.initialUsedTokens
       : 0;
+  const priorTurnSteps =
+    typeof options?.priorTurnSteps === "number" && options.priorTurnSteps > 0
+      ? options.priorTurnSteps
+      : 0;
+  const priorTurnOutputTokens =
+    typeof options?.priorTurnOutputTokens === "number" && options.priorTurnOutputTokens > 0
+      ? options.priorTurnOutputTokens
+      : 0;
+  const priorTurnReasoningTokens =
+    typeof options?.priorTurnReasoningTokens === "number" && options.priorTurnReasoningTokens > 0
+      ? options.priorTurnReasoningTokens
+      : 0;
+  let usedTokens = initialUsedTokens;
+  let latestUsageUpdateUsed = 0;
   let contextWindow: number | undefined;
   let fullText = "";
   let textChars = 0;
@@ -61,16 +81,67 @@ export function createStreamConverter(options?: StreamConverterOptions): StreamC
         typeof promptUsage.cachedReadTokens === "number" ||
         typeof promptUsage.outputTokens === "number")
     ) {
-      const noCache = promptUsage.inputTokens ?? 0;
-      const cacheRead =
+      const rawNoCache = promptUsage.inputTokens ?? 0;
+      const rawCacheRead =
         typeof promptUsage.cachedReadTokens === "number" ? promptUsage.cachedReadTokens : undefined;
-      const cacheWrite =
+      const rawCacheWrite =
         typeof promptUsage.cachedWriteTokens === "number" ? promptUsage.cachedWriteTokens : undefined;
-      const inputTotal = noCache + (cacheRead ?? 0) + (cacheWrite ?? 0);
+      const rawInputTotal = rawNoCache + (rawCacheRead ?? 0) + (rawCacheWrite ?? 0);
+
+      // `agy acp` returns cumulative multi-step `promptUsage` across all internal LLM calls in a
+      // `session/prompt` turn, whereas OpenCode treats each assistant step's usage as single-request
+      // context occupancy (for compaction + context meter) and sums across steps for session totals.
+      // When `promptUsage` is cumulative across a multi-step turn, scale the input breakdown down to
+      // the authoritative single-request occupancy (`usage_update.used`) and subtract already-emitted
+      // prior-step output so compaction never falsely fires and tokens are not double-counted.
+      const occupancyTarget = latestUsageUpdateUsed > 0 ? latestUsageUpdateUsed : initialUsedTokens;
+      const isCumulative =
+        occupancyTarget > 0 &&
+        rawInputTotal > occupancyTarget &&
+        (priorTurnSteps > 0 || (latestUsageUpdateUsed > 0 && rawInputTotal > latestUsageUpdateUsed * 1.25));
+
+      if (isCumulative) {
+        const scale = occupancyTarget / rawInputTotal;
+        const cacheRead =
+          rawCacheRead !== undefined ? Math.round(rawCacheRead * scale) : undefined;
+        const cacheWrite =
+          rawCacheWrite !== undefined
+            ? Math.min(occupancyTarget - (cacheRead ?? 0), Math.round(rawCacheWrite * scale))
+            : undefined;
+        const noCache = Math.max(0, occupancyTarget - (cacheRead ?? 0) - (cacheWrite ?? 0));
+
+        const outputTotal =
+          typeof promptUsage.outputTokens === "number"
+            ? Math.max(0, promptUsage.outputTokens - priorTurnOutputTokens)
+            : estOutputTotal;
+        const rawReasoning =
+          typeof promptUsage.thoughtTokens === "number" && promptUsage.thoughtTokens > 0
+            ? Math.max(0, promptUsage.thoughtTokens - priorTurnReasoningTokens)
+            : estReasoningTokens;
+        const reasoning = rawReasoning > 0 ? Math.min(outputTotal, rawReasoning) : undefined;
+        const textOut = Math.max(0, outputTotal - (reasoning ?? 0));
+
+        usedTokens = occupancyTarget + Math.min(textOut, estTextTokens);
+
+        return {
+          inputTokens: {
+            total: occupancyTarget,
+            noCache,
+            cacheRead,
+            cacheWrite,
+          },
+          outputTokens: {
+            total: outputTotal,
+            text: textOut > 0 ? textOut : undefined,
+            reasoning,
+          },
+        };
+      }
+
       if (typeof promptUsage.totalTokens === "number" && promptUsage.totalTokens > 0) {
         usedTokens = promptUsage.totalTokens;
-      } else if (inputTotal > 0) {
-        usedTokens = inputTotal;
+      } else if (rawInputTotal > 0) {
+        usedTokens = rawInputTotal;
       }
 
       const outputTotal = promptUsage.outputTokens ?? estOutputTotal;
@@ -84,10 +155,10 @@ export function createStreamConverter(options?: StreamConverterOptions): StreamC
 
       return {
         inputTokens: {
-          total: inputTotal,
-          noCache,
-          cacheRead,
-          cacheWrite,
+          total: rawInputTotal,
+          noCache: rawNoCache,
+          cacheRead: rawCacheRead,
+          cacheWrite: rawCacheWrite,
         },
         outputTokens: {
           total: outputTotal,
@@ -97,13 +168,18 @@ export function createStreamConverter(options?: StreamConverterOptions): StreamC
       };
     }
 
+    // Intermediate `tool-calls` step (or fallback without `promptUsage`): attribute the prior
+    // cached prefix (`initialUsedTokens`) to `cacheRead` and only the newly added delta to
+    // `noCache` so total context occupancy stays exact while avoiding massive fake uncached inflation.
+    const cacheRead =
+      initialUsedTokens > 0 && usedTokens > 0 ? Math.min(initialUsedTokens, usedTokens) : undefined;
+    const noCache = cacheRead !== undefined ? Math.max(0, usedTokens - cacheRead) : usedTokens;
+
     return {
       inputTokens: {
         total: usedTokens,
-        // OpenCode derives recorded input tokens from noCache+cacheRead+cacheWrite;
-        // leaving noCache undefined records input=0 and breaks compaction accounting.
-        noCache: usedTokens,
-        cacheRead: undefined,
+        noCache,
+        cacheRead,
         cacheWrite: undefined,
       },
       outputTokens: {
@@ -119,7 +195,10 @@ export function createStreamConverter(options?: StreamConverterOptions): StreamC
       const parts: LanguageModelV3StreamPart[] = [];
 
       if (update.sessionUpdate === "usage_update") {
-        if (typeof update.used === "number") usedTokens = update.used;
+        if (typeof update.used === "number") {
+          usedTokens = update.used;
+          if (update.used > 0) latestUsageUpdateUsed = update.used;
+        }
         if (typeof update.size === "number" && update.size > 0) contextWindow = update.size;
         return parts;
       }

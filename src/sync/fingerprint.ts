@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
+import { isSystemUpdateMessage } from "../language-model/convert-prompt.js";
 
 export interface PromptGroup {
   readonly role: "user" | "assistant" | "tool";
@@ -40,14 +41,14 @@ export function fingerprintPrompt(prompt: LanguageModelV3Prompt): PromptGroup[] 
 
   while (i < prompt.length) {
     const msg = prompt[i]!;
-    if (msg.role === "system") {
+    if (isSystemUpdateMessage(msg)) {
       i++;
       continue;
     }
 
-    const role = msg.role;
+    const role = msg.role as "user" | "assistant" | "tool";
     const start = i;
-    while (i < prompt.length && prompt[i]!.role === role) {
+    while (i < prompt.length && !isSystemUpdateMessage(prompt[i]!) && prompt[i]!.role === role) {
       i++;
     }
     const slice = prompt.slice(start, i);

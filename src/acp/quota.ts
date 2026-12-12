@@ -133,10 +133,8 @@ export function parseAgyUsageJson(
   }
 
   const data = parsed.command?.data;
-  const groups: QuotaGroup[] = (data?.groups ?? []).map((g) => ({
-    name: g.name ?? "Unknown Group",
-    description: g.description,
-    buckets: (g.buckets ?? []).map((b) => {
+  const groups: QuotaGroup[] = (data?.groups ?? []).map((g) => {
+    const buckets: QuotaBucket[] = (g.buckets ?? []).map((b) => {
       const frac = typeof b.remaining_fraction === "number" ? Math.max(0, Math.min(1, b.remaining_fraction)) : 0;
       return {
         id: b.id ?? "",
@@ -144,12 +142,17 @@ export function parseAgyUsageJson(
         window: b.window ?? "unknown",
         remainingFraction: frac,
         remainingPercent: Math.round(frac * 100),
-        resetTime: b.reset_time || undefined,
+        ...(typeof b.reset_time === "string" && b.reset_time ? { resetTime: b.reset_time } : {}),
         disabled: b.disabled === true,
-        description: b.description,
+        ...(typeof b.description === "string" ? { description: b.description } : {}),
       };
-    }),
-  }));
+    });
+    return {
+      name: g.name ?? "Unknown Group",
+      ...(typeof g.description === "string" ? { description: g.description } : {}),
+      buckets,
+    };
+  });
 
   return {
     profileId: profile.id,
@@ -159,7 +162,7 @@ export function parseAgyUsageJson(
     authMode: profile.authMode,
     status: "ok",
     fetchedAt,
-    description: data?.description,
+    ...(typeof data?.description === "string" ? { description: data.description } : {}),
     groups,
   };
 }

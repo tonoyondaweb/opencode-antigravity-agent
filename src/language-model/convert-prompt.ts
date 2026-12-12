@@ -27,9 +27,57 @@ export function extractSystemPrompt(prompt: LanguageModelV3Prompt): string | und
   return parts.length > 0 ? parts.join("\n\n") : undefined;
 }
 
+const PURE_SYSTEM_UPDATE_RE = /^(?:<system-update>[\s\S]*?<\/system-update>\s*)+$/;
+const SYSTEM_UPDATE_BLOCK_RE = /<system-update>([\s\S]*?)<\/system-update>/g;
+
 /**
- * Extracts any non-empty `system` messages appended after `fromIndex` (e.g. incremental
- * Code Mode catalog updates or browser tab notices between turns).
+ * Returns true when OpenCode encoded an incremental harness system notice as a
+ * `role: "user"` message containing solely `<system-update>...</system-update>` blocks.
+ */
+export function isInlineSystemUpdateMessage(msg: LanguageModelV3Message): boolean {
+  if (msg.role !== "user" || msg.content.length === 0) return false;
+  let combined = "";
+  for (const part of msg.content) {
+    if (part.type !== "text") return false;
+    combined += (combined ? "\n" : "") + part.text;
+  }
+  const trimmed = combined.trim();
+  return trimmed.length > 0 && PURE_SYSTEM_UPDATE_RE.test(trimmed);
+}
+
+/**
+ * Returns true for both native `role: "system"` messages and OpenCode's `role: "user"`
+ * `<system-update>` harness notices.
+ */
+export function isSystemUpdateMessage(msg: LanguageModelV3Message): boolean {
+  return msg.role === "system" || isInlineSystemUpdateMessage(msg);
+}
+
+/**
+ * Extracts non-empty update body text(s) from either a `role: "system"` message or
+ * an OpenCode `role: "user"` `<system-update>` message.
+ */
+export function extractSystemUpdateTexts(msg: LanguageModelV3Message): string[] {
+  if (msg.role === "system") {
+    const trimmed = msg.content.trim();
+    return trimmed.length > 0 ? [trimmed] : [];
+  }
+  if (!isInlineSystemUpdateMessage(msg)) return [];
+  const combined = msg.content
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .join("\n")
+    .trim();
+  const texts: string[] = [];
+  for (const match of combined.matchAll(SYSTEM_UPDATE_BLOCK_RE)) {
+    const inner = (match[1] ?? "").trim();
+    if (inner.length > 0) texts.push(inner);
+  }
+  return texts;
+}
+
+/**
+ * Extracts any non-empty system updates (`role: "system"` or `role: "user"` `<system-update>`)
+ * appended at or after `fromIndex` (e.g. incremental Code Mode catalog updates or browser tab notices).
  */
 export function extractSystemUpdatesSince(
   prompt: LanguageModelV3Prompt,
@@ -38,25 +86,32 @@ export function extractSystemUpdatesSince(
   const updates: string[] = [];
   for (let i = Math.max(0, fromIndex); i < prompt.length; i++) {
     const msg = prompt[i]!;
-    if (msg.role === "system" && msg.content.trim().length > 0) {
-      updates.push(msg.content.trim());
+    for (const text of extractSystemUpdateTexts(msg)) {
+      updates.push(text);
     }
   }
   return updates;
 }
 
 /**
- * Extracts non-empty `system` messages that appear *after* the trailing `tool` messages
- * (e.g. mid-turn catalog updates injected while tools were executing).
+ * Extracts non-empty system updates (`role: "system"` or `role: "user"` `<system-update>`)
+ * that appear after or interleaved within the trailing `tool` messages (e.g. mid-turn catalog
+ * updates injected while tools were executing).
  */
 export function extractSystemUpdatesAfterTrailingTools(prompt: LanguageModelV3Prompt): string[] {
+  const firstNonSystemIdx = prompt.findIndex((m) => m.role !== "system");
+  const lowerBound = firstNonSystemIdx === -1 ? prompt.length : firstNonSystemIdx;
   const trailing: string[] = [];
-  for (let i = prompt.length - 1; i >= 0; i--) {
+  for (let i = prompt.length - 1; i >= lowerBound; i--) {
     const msg = prompt[i]!;
-    if (msg.role === "system") {
-      if (msg.content.trim().length > 0) trailing.unshift(msg.content.trim());
+    if (isSystemUpdateMessage(msg)) {
+      const texts = extractSystemUpdateTexts(msg);
+      for (let j = texts.length - 1; j >= 0; j--) {
+        trailing.unshift(texts[j]!);
+      }
       continue;
     }
+    if (msg.role === "tool") continue;
     break;
   }
   return trailing;
@@ -65,13 +120,14 @@ export function extractSystemUpdatesAfterTrailingTools(prompt: LanguageModelV3Pr
 /**
  * Extracts trailing `tool-result` parts from the prompt so they can be fed back
  * into paused `PendingTools` MCP requests. Skips trailing/interleaved `system`
- * messages so mid-turn system updates never kill a live paused session.
+ * and `role: "user"` `<system-update>` messages so mid-turn system updates never
+ * kill a live paused session.
  */
 export function extractTrailingToolResults(prompt: LanguageModelV3Prompt): ExtractedToolResult[] {
   const results: ExtractedToolResult[] = [];
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]!;
-    if (msg.role === "system") continue;
+    if (isSystemUpdateMessage(msg)) continue;
     if (msg.role !== "tool") break;
     for (const part of msg.content) {
       if (part.type !== "tool-result") continue;
@@ -148,7 +204,7 @@ function serializeMessageForSeed(
   msg: LanguageModelV3Message,
   toolResultLimit = MAX_SEED_TOOL_RESULT_CHARS,
 ): string {
-  if (msg.role === "system") return "";
+  if (isSystemUpdateMessage(msg)) return "";
   if (msg.role === "user") {
     const text = msg.content
       .map((p) => (p.type === "text" ? p.text : `[file:${p.mediaType}]`))
@@ -234,7 +290,7 @@ export function convertPromptSliceToAcp(
   extraSystemUpdates?: readonly string[],
 ): AcpPromptBlock[] {
   const rawSlice = prompt.slice(startIndex);
-  const slice = rawSlice.filter((m) => m.role !== "system");
+  const slice = rawSlice.filter((m) => !isSystemUpdateMessage(m));
   const blocks: AcpPromptBlock[] = [];
 
   // Forward incremental mid-conversation system updates (excluding leading base system messages at index 0).
@@ -246,11 +302,10 @@ export function convertPromptSliceToAcp(
     }
   }
   if (firstNonSystemIdx !== -1) {
-    const scanStart = Math.max(startIndex, firstNonSystemIdx + 1);
+    const scanStart = Math.max(startIndex, firstNonSystemIdx);
     for (let i = scanStart; i < prompt.length; i++) {
       const msg = prompt[i]!;
-      if (msg.role === "system" && msg.content.trim().length > 0) {
-        const text = msg.content.trim();
+      for (const text of extractSystemUpdateTexts(msg)) {
         if (!inlineSystemUpdates.includes(text)) {
           inlineSystemUpdates.push(text);
         }

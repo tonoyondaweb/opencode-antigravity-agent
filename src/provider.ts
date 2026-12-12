@@ -11,9 +11,27 @@ import type { ActiveProfileResolution } from "./integration.js";
 
 type PluginContext = Plugin.Context;
 
+export const DEFAULT_CATALOG_REFRESH_TTL_MS = 60 * 60_000;
+
+export interface RegisterProfileProviderOptions {
+  /** Minimum age (ms) of a warm cached model catalog before triggering a background refresh probe. */
+  readonly catalogRefreshTtlMs?: number;
+  /** Optional probe override for testing. */
+  readonly probe?: (
+    config: PluginConfig,
+    profile: ProfileConfig,
+    cwd: string,
+  ) => Promise<readonly ProbedModel[]>;
+  /** Optional clock override for testing. */
+  readonly now?: () => number;
+}
+
 interface StoredCatalog {
   readonly models: readonly ProbedModel[];
+  readonly updatedAt?: number;
 }
+
+const inFlightProbes = new Map<string, Promise<readonly ProbedModel[]>>();
 
 function connectionIdOf(connection?: ConnectionInfo): string | undefined {
   return connection && "id" in connection && typeof connection.id === "string" ? connection.id : undefined;
@@ -32,7 +50,7 @@ function catalogStorageKey(profile: ProfileConfig, connectionId?: string): strin
   return `catalog:${parts.join(":")}`;
 }
 
-function toJsonCatalog(models: readonly ProbedModel[]) {
+function toJsonCatalog(models: readonly ProbedModel[], updatedAt: number) {
   return {
     models: models.map((m) => ({
       id: m.id,
@@ -40,6 +58,7 @@ function toJsonCatalog(models: readonly ProbedModel[]) {
       efforts: [...m.efforts],
       contextWindow: m.contextWindow,
     })),
+    updatedAt,
   };
 }
 
@@ -102,8 +121,26 @@ export async function registerProfileProvider(
   config: PluginConfig,
   baseProfile: ProfileConfig,
   resolveActive: () => Promise<ActiveProfileResolution> = async () => ({ profile: baseProfile }),
+  options?: RegisterProfileProviderOptions,
 ): Promise<{ readonly refresh: () => Promise<void> }> {
   const providerID = profileProviderId(baseProfile);
+  const ttlMs = options?.catalogRefreshTtlMs ?? DEFAULT_CATALOG_REFRESH_TTL_MS;
+  const now = options?.now ?? (() => Date.now());
+  const runProbe = async (key: string, profile: ProfileConfig): Promise<readonly ProbedModel[]> => {
+    if (options?.probe) {
+      return options.probe(config, profile, ctx.location.directory).catch(() => []);
+    }
+    const existing = inFlightProbes.get(key);
+    if (existing) return existing;
+    const p = probeWithTimeout(config, profile, ctx.location.directory).finally(() => {
+      if (inFlightProbes.get(key) === p) {
+        inFlightProbes.delete(key);
+      }
+    });
+    inFlightProbes.set(key, p);
+    return p;
+  };
+
   let active = await resolveActive();
   const initialKey = catalogStorageKey(active.profile, connectionIdOf(active.connection));
   const saved = (await ctx.storage.get(initialKey)) as StoredCatalog | undefined;
@@ -112,10 +149,10 @@ export async function registerProfileProvider(
 
   // Cold cache for this active account: await the initial probe so models appear immediately.
   if (models.length === 0) {
-    const discovered = await probeWithTimeout(config, active.profile, ctx.location.directory);
+    const discovered = await runProbe(initialKey, active.profile);
     if (discovered.length > 0) {
       models = discovered;
-      await ctx.storage.set(initialKey, toJsonCatalog(models));
+      await ctx.storage.set(initialKey, toJsonCatalog(models, now()));
     }
   }
 
@@ -123,6 +160,7 @@ export async function registerProfileProvider(
     editor.add({
       info: {
         id: providerID as never,
+        canonical: "google" as never,
         integrationID: providerID as never,
         name: baseProfile.name,
         activation: "enabled",
@@ -153,18 +191,25 @@ export async function registerProfileProvider(
       await ctx.provider.reload();
     }
 
-    const discovered = await probeWithTimeout(config, next.profile, ctx.location.directory);
+    const discovered = await runProbe(nextKey, next.profile);
     if (gen !== refreshGen) return;
     if (discovered.length === 0) return;
-    if (nextKey === prevKey && JSON.stringify(discovered) === JSON.stringify(models)) return;
+
+    const changed = nextKey !== prevKey || JSON.stringify(discovered) !== JSON.stringify(models);
     models = discovered;
-    await ctx.storage.set(nextKey, toJsonCatalog(models));
+    // Always persist updatedAt so the warm-cache TTL resets even when the catalog is unchanged.
+    await ctx.storage.set(nextKey, toJsonCatalog(models, now()));
+    if (!changed) return;
     await ctx.provider.reload();
   };
 
-  // Warm cache: refresh asynchronously in the background without blocking startup.
+  // Warm cache: refresh asynchronously only when the cached catalog is stale beyond TTL.
   if (saved?.models && saved.models.length > 0) {
-    void refresh().catch(() => undefined);
+    const lastUpdatedAt = typeof saved.updatedAt === "number" ? saved.updatedAt : 0;
+    const isStale = ttlMs <= 0 || now() - lastUpdatedAt >= ttlMs;
+    if (isStale) {
+      void refresh().catch(() => undefined);
+    }
   }
 
   return { refresh };
