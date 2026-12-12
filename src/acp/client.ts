@@ -20,6 +20,8 @@ export interface AgyAcpClientOptions {
   readonly onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
   /** Timeout in ms for control RPCs like `initialize`, `session/new`, `session/fork`. Defaults to 30s. */
   readonly rpcTimeoutMs?: number;
+  /** Optional extra environment variables merged into the spawned `agy acp` process. */
+  readonly extraEnv?: Readonly<Record<string, string>>;
 }
 
 interface PendingRpc {
@@ -118,7 +120,11 @@ export class AgyAcpClient {
 
     proc.on("error", (err) => {
       this.closed = true;
-      const wrapped = new Error(`Failed to spawn/communicate with agy acp: ${err.message}`);
+      const wrapped = new Error(`Failed to spawn/communicate with agy acp: ${err.message}`, { cause: err });
+      const errno = (err as NodeJS.ErrnoException).code;
+      if (errno) {
+        (wrapped as NodeJS.ErrnoException).code = errno;
+      }
       this.rejectAllPending(wrapped);
     });
 
@@ -154,7 +160,7 @@ export class AgyAcpClient {
     if (options.profile.geminiDir) args.push("--gemini-dir", options.profile.geminiDir);
     if (options.profile.appDataDir) args.push("--app-data-dir", options.profile.appDataDir);
 
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    const env: NodeJS.ProcessEnv = { ...process.env, ...(options.extraEnv ?? {}) };
     if (options.profile.authMode === "oauth-personal") {
       delete env.GEMINI_API_KEY;
       delete env.GOOGLE_CLOUD_PROJECT;

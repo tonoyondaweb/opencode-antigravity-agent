@@ -6,8 +6,14 @@ import type {
 } from "@ai-sdk/provider";
 import { ensureBridgeAgentFile } from "./acp/agent-file.js";
 import { AgyAcpClient } from "./acp/client.js";
+import { classifyAgyError } from "./acp/errors.js";
 import type { AcpPromptResult, AcpPromptUsage, AcpSessionUpdate } from "./acp/types.js";
-import type { PluginConfig, ProfileConfig } from "./config.js";
+import {
+  applyRuntimeOverrides,
+  type PluginConfig,
+  type ProfileConfig,
+  type ProviderRuntimeOverrides,
+} from "./config.js";
 import {
   appendTurnConstraints,
   convertPromptSliceToAcp,
@@ -36,6 +42,13 @@ export interface RunTurnRequest {
   readonly responseFormat?: LanguageModelV3CallOptions["responseFormat"];
   readonly emit: (part: LanguageModelV3StreamPart) => void;
   readonly signal: AbortSignal;
+  /** Optional `providers.<id>` runtime overrides from OpenCode's `aisdk.hook("sdk")`. */
+  readonly overrides?: ProviderRuntimeOverrides;
+}
+
+export interface SessionManagerCallbacks {
+  readonly onAuthError?: (err: unknown) => Promise<void> | void;
+  readonly onTurnSuccess?: () => Promise<void> | void;
 }
 
 /**
@@ -81,8 +94,8 @@ interface LiveSession {
   idleTimer?: ReturnType<typeof setTimeout>;
 }
 
-function profileIdentityKey(profile: ProfileConfig): string {
-  return `${profile.id}|${profile.authMode}|${profile.geminiDir ?? ""}|${profile.appDataDir ?? ""}|${profile.gcpProject ?? ""}`;
+function profileIdentityKey(profile: ProfileConfig, config?: PluginConfig): string {
+  return `${profile.id}|${profile.authMode}|${profile.geminiDir ?? ""}|${profile.appDataDir ?? ""}|${profile.gcpProject ?? ""}|${profile.gcpLocation ?? ""}|${config?.agyPath ?? ""}|${config?.agentName ?? ""}`;
 }
 
 /**
@@ -128,6 +141,7 @@ export class SessionManager {
     private readonly cwd: string,
     private readonly resolveProfile: () => Promise<ProfileConfig> = async () => this.profile,
     private readonly bindingStore?: SessionBindingStore,
+    private readonly callbacks?: SessionManagerCallbacks,
   ) {}
 
   private key(opencodeSessionId: string): string {
@@ -283,15 +297,27 @@ export class SessionManager {
     const isBranch = req.kind === "compaction" || req.kind === "generate";
     const isPrimary = req.kind === "primary" && Boolean(req.opencodeSessionId);
 
-    // Ephemeral / branch execution (compaction, generate, title, or no sessionId)
-    if (!isPrimary) {
-      await this.runBranchOrEphemeral(req, isBranch);
-      return;
+    try {
+      if (req.kind === "compaction" && req.sourceSessionId) {
+        const sourceSessionId = req.sourceSessionId;
+        const k = this.key(sourceSessionId);
+        await this.withSessionLock(k, () => this.runCompactionLocked(sourceSessionId, k, req));
+      } else if (!isPrimary) {
+        // Ephemeral / branch execution (generate, title, standalone compaction, or no sessionId)
+        await this.runBranchOrEphemeral(req, isBranch);
+      } else {
+        const opencodeSessionId = req.opencodeSessionId!;
+        const k = this.key(opencodeSessionId);
+        await this.withSessionLock(k, () => this.runPrimaryTurnLocked(opencodeSessionId, k, req));
+      }
+      await this.callbacks?.onTurnSuccess?.();
+    } catch (err) {
+      const classified = classifyAgyError(err);
+      if (classified.kind === "auth" || classified.kind === "missing_binary") {
+        await this.callbacks?.onAuthError?.(err);
+      }
+      throw err;
     }
-
-    const opencodeSessionId = req.opencodeSessionId!;
-    const k = this.key(opencodeSessionId);
-    await this.withSessionLock(k, () => this.runPrimaryTurnLocked(opencodeSessionId, k, req));
   }
 
   private async runPrimaryTurnLocked(
@@ -408,13 +434,16 @@ export class SessionManager {
     allowFork = true,
     allowResume = true,
   ): Promise<LiveSession> {
-    const profile = await this.resolveProfile();
-    const profileKey = profileIdentityKey(profile);
+    const baseProfile = await this.resolveProfile();
+    const effective = applyRuntimeOverrides(this.config, baseProfile, req.overrides);
+    const profile = effective.profile;
+    const effectiveConfig = effective.config;
+    const profileKey = profileIdentityKey(profile, effectiveConfig);
     const systemHash = fingerprintSystemPrompt(req.prompt);
-    await ensureBridgeAgentFile(this.config.agentName, profile);
+    await ensureBridgeAgentFile(effectiveConfig.agentName, profile);
     const pendingTools = new PendingTools();
     const mcpServer = await OpenCodeMcpServer.start(req.tools, pendingTools, {
-      maxOutputChars: this.config.maxMcpToolOutputChars,
+      maxOutputChars: effectiveConfig.maxMcpToolOutputChars,
     });
 
     // 1. Live fork fast path: if forked from another live idle OpenCode session on the same profile.
@@ -464,9 +493,11 @@ export class SessionManager {
     let client: AgyAcpClient | undefined;
     try {
       client = await AgyAcpClient.start({
-        config: this.config,
+        config: effectiveConfig,
         profile,
         cwd: this.cwd,
+        rpcTimeoutMs: effective.rpcTimeoutMs,
+        extraEnv: effective.extraEnv,
         onUpdate: (sid, update) => {
           listeners.get(sid)?.(update);
         },
@@ -825,15 +856,30 @@ export class SessionManager {
 
   private buildBranchBlocks(
     req: RunTurnRequest,
-    parentSystemHash: string | undefined,
+    parentHistory: SessionHistoryRecord | undefined,
     branchSystemHash: string | undefined,
   ) {
     const lastIdx = Math.max(0, req.prompt.length - 1);
-    const blocks = appendTurnConstraints(convertPromptSliceToAcp(req.prompt, lastIdx), {
-      toolChoice: req.toolChoice,
-      responseFormat: req.responseFormat,
-    });
-    if (req.kind === "compaction" && branchSystemHash && branchSystemHash !== parentSystemHash) {
+    let startIdx = lastIdx;
+    if (req.kind === "compaction" && parentHistory) {
+      // Forward any intermediate turns (e.g. from another provider) appended after `parentHistory`,
+      // while ignoring the compaction agent's different system prompt. If older tool outputs were
+      // pruned by OpenCode before compaction, fall back to `lastIdx` so the warm parent history is reused.
+      const sync = decideSync(req.prompt, { ...parentHistory, systemHash: undefined });
+      if (sync.kind === "continue" || sync.kind === "catch-up") {
+        startIdx = Math.min(sync.start, lastIdx);
+      }
+    }
+    const betweenSystemUpdates =
+      startIdx > 0 ? extractBetweenTurnSystemUpdates(req.prompt, startIdx) : undefined;
+    const blocks = appendTurnConstraints(
+      convertPromptSliceToAcp(req.prompt, startIdx, undefined, betweenSystemUpdates),
+      {
+        toolChoice: req.toolChoice,
+        responseFormat: req.responseFormat,
+      },
+    );
+    if (req.kind === "compaction" && branchSystemHash && branchSystemHash !== parentHistory?.systemHash) {
       const compactionSystem = extractSystemPrompt(req.prompt);
       if (compactionSystem) {
         blocks.unshift({
@@ -880,10 +926,173 @@ export class SessionManager {
   }
 
   /**
-   * Handles `compaction`, `generate`, or `title` requests:
+   * Runs `compaction` in-place on the parent `agySessionId` (never calling `session/fork`),
+   * then retires the pre-compaction session and drops its binding:
+   * - Antigravity/Cloud Code routes prompt KV caches by backend `sessionID`; `session/fork`
+   *   creates a new `sessionID` and consistently yields 0% cache hit on Gemini (~5% on Claude),
+   *   whereas prompting in-place on the live or resumed `agySessionId` achieves ~86-97% cache hit.
+   * - Because OpenCode replaces the conversation history immediately after compaction, the
+   *   pre-compaction ACP session is terminal and can be retired right away (freeing worker memory
+   *   and preventing stale `session/resume` attempts on the next turn).
+   */
+  private async runCompactionLocked(
+    sourceSessionId: string,
+    k: string,
+    req: RunTurnRequest,
+  ): Promise<void> {
+    if (req.signal.aborted) {
+      throw new Error("Request aborted");
+    }
+
+    const baseProfile = await this.resolveProfile();
+    const effective = applyRuntimeOverrides(this.config, baseProfile, req.overrides);
+    const profile = effective.profile;
+    const effectiveConfig = effective.config;
+    const profileKey = profileIdentityKey(profile, effectiveConfig);
+    const systemHash = fingerprintSystemPrompt(req.prompt);
+
+    let parent = this.live.get(k);
+    if (parent?.handle.client.isClosed) {
+      await this.retireUnlocked(sourceSessionId, false);
+      parent = undefined;
+    }
+
+    // 1. Live in-place compaction fast path (same `agySessionId` + same `mcpServers` -> warm KV cache).
+    if (
+      parent &&
+      !parent.pendingTools.hasPending &&
+      !parent.activePromptPromise &&
+      parent.profileKey === profileKey
+    ) {
+      this.clearIdleTimer(parent);
+      parent.activeStep = undefined;
+      parent.bufferedUpdates.length = 0;
+      parent.bufferedToolCalls.length = 0;
+
+      const converter = createStreamConverter({ initialUsedTokens: parent.lastUsedTokens });
+      parent.pendingTools.onToolCall((call) => {
+        // Keep the parent's MCP server attached so tool declarations remain identical for KV cache
+        // affinity, while immediately rejecting any stray tool invocation during compaction.
+        parent!.pendingTools.resolve(call.callId, {
+          content: [
+            {
+              type: "text",
+              text: "Tools are disabled during compaction. Do not invoke any tools; output the compaction summary directly as plain text.",
+            },
+          ],
+          isError: true,
+        });
+      });
+      parent.handle.listeners.set(parent.agySessionId, (update) => {
+        for (const part of converter.pushUpdate(update)) {
+          req.emit(part);
+        }
+      });
+
+      try {
+        await this.applyModelOptions(parent, req.modelId, req.effort);
+        const blocks = this.buildBranchBlocks(req, parent.history, systemHash);
+        const res = await this.runCancellablePrompt(
+          parent.handle.client,
+          parent.agySessionId,
+          blocks,
+          req.signal,
+        );
+        for (const part of converter.finish(res.stopReason, false, res.usage)) {
+          req.emit(part);
+        }
+        return;
+      } finally {
+        await this.retireUnlocked(sourceSessionId, true);
+      }
+    }
+
+    // 2. Persisted in-place compaction path (`session/resume` on the same `agySessionId` without forking)
+    //    or isolated ephemeral fallback if no compatible persisted binding exists.
+    await ensureBridgeAgentFile(effectiveConfig.agentName, profile);
+    const persistedParent = this.bindingStore
+      ? await this.bindingStore.get(this.profile.id, sourceSessionId)
+      : undefined;
+
+    const converter = createStreamConverter({ initialUsedTokens: persistedParent?.lastUsedTokens });
+    let activeSid = "";
+    let resumedExisting = false;
+    const client = await AgyAcpClient.start({
+      config: effectiveConfig,
+      profile,
+      cwd: this.cwd,
+      rpcTimeoutMs: effective.rpcTimeoutMs,
+      extraEnv: effective.extraEnv,
+      onUpdate: (sid, update) => {
+        if (sid !== activeSid) return;
+        for (const part of converter.pushUpdate(update)) {
+          req.emit(part);
+        }
+      },
+    });
+
+    try {
+      let blocks: ReturnType<typeof appendTurnConstraints> | undefined;
+
+      const resumeAllowed =
+        persistedParent &&
+        persistedParent.profileKey === profileKey &&
+        persistedParent.cwd === this.cwd &&
+        client.supportsResume;
+
+      if (resumeAllowed) {
+        try {
+          const resumed = await client.resumeSession({
+            sessionId: persistedParent.agySessionId,
+            cwd: this.cwd,
+            mcpServers: [],
+          });
+          activeSid = resumed.sessionId || persistedParent.agySessionId;
+          resumedExisting = true;
+          blocks = this.buildBranchBlocks(req, persistedParent.history, systemHash);
+        } catch {
+          // Persisted session missing/corrupt on disk -> fall through to fresh ephemeral session.
+        }
+      }
+
+      if (!activeSid) {
+        const created = await client.newSession({
+          cwd: this.cwd,
+          mcpServers: [],
+          appendSystemPrompt: extractSystemPrompt(req.prompt),
+        });
+        activeSid = created.sessionId;
+        blocks = appendTurnConstraints(convertPromptSliceToAcp(req.prompt, 0), {
+          toolChoice: req.toolChoice,
+          responseFormat: req.responseFormat,
+        });
+      }
+
+      await client.setConfigOption(activeSid, "model", req.modelId);
+      if (req.effort) {
+        await client.setConfigOption(activeSid, "thought_level", req.effort).catch(() => undefined);
+      }
+
+      const res = await this.runCancellablePrompt(client, activeSid, blocks!, req.signal);
+      for (const part of converter.finish(res.stopReason, false, res.usage)) {
+        req.emit(part);
+      }
+      await this.deleteBinding(sourceSessionId);
+    } finally {
+      if (activeSid) {
+        await client.closeSession(activeSid).catch(() => undefined);
+      }
+      client.close();
+      if (resumedExisting) {
+        await this.deleteBinding(sourceSessionId);
+      }
+    }
+  }
+
+  /**
+   * Handles `generate`, `title`, or standalone ephemeral requests:
    * - When `isBranch` and a live idle parent session exists with `supportsFork`, forks the parent
-   *   session via `session/fork` to reuse full context + prompt cache without polluting the primary session.
-   *   For `compaction`, differing system prompts are injected inline as `<compaction_instructions>`.
+   *   session via `session/fork` to reuse full context without polluting the primary session.
    * - When `isBranch` and the parent is persisted (evicted/restarted), resumes and forks it in an
    *   ephemeral worker to avoid 24 KB transcript truncation.
    * - Otherwise runs an isolated ephemeral `agy acp` session and closes it immediately after.
@@ -893,8 +1102,11 @@ export class SessionManager {
       throw new Error("Request aborted");
     }
 
-    const profile = await this.resolveProfile();
-    const profileKey = profileIdentityKey(profile);
+    const baseProfile = await this.resolveProfile();
+    const effective = applyRuntimeOverrides(this.config, baseProfile, req.overrides);
+    const profile = effective.profile;
+    const effectiveConfig = effective.config;
+    const profileKey = profileIdentityKey(profile, effectiveConfig);
     const systemHash = fingerprintSystemPrompt(req.prompt);
 
     const parent =
@@ -944,7 +1156,7 @@ export class SessionManager {
                 .catch(() => undefined);
             }
 
-            const blocks = this.buildBranchBlocks(req, parent.history?.systemHash, systemHash);
+            const blocks = this.buildBranchBlocks(req, parent.history, systemHash);
             const res = await this.runCancellablePrompt(parent.handle.client, forkedSid, blocks, req.signal);
 
             for (const part of converter.finish(res.stopReason, false, res.usage)) {
@@ -965,7 +1177,7 @@ export class SessionManager {
     }
 
     // Ephemeral one-shot worker (tries cold resume+fork for persisted branch parents first)
-    await ensureBridgeAgentFile(this.config.agentName, profile);
+    await ensureBridgeAgentFile(effectiveConfig.agentName, profile);
     const persistedParent =
       isBranch && req.sourceSessionId && this.bindingStore
         ? await this.bindingStore.get(this.profile.id, req.sourceSessionId)
@@ -974,9 +1186,11 @@ export class SessionManager {
     const converter = createStreamConverter({ initialUsedTokens: persistedParent?.lastUsedTokens });
     let activeSid = "";
     const client = await AgyAcpClient.start({
-      config: this.config,
+      config: effectiveConfig,
       profile,
       cwd: this.cwd,
+      rpcTimeoutMs: effective.rpcTimeoutMs,
+      extraEnv: effective.extraEnv,
       onUpdate: (sid, update) => {
         if (sid !== activeSid) return;
         for (const part of converter.pushUpdate(update)) {
@@ -1013,7 +1227,7 @@ export class SessionManager {
             });
             await client.closeSession(persistedParent.agySessionId).catch(() => undefined);
             activeSid = forked.sessionId;
-            blocks = this.buildBranchBlocks(req, persistedParent.history.systemHash, systemHash);
+            blocks = this.buildBranchBlocks(req, persistedParent.history, systemHash);
           } catch {
             await client.closeSession(persistedParent.agySessionId).catch(() => undefined);
           }

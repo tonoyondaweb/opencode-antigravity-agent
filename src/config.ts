@@ -26,6 +26,11 @@ export interface ProfileConfig {
   /** Optional Google Cloud project/location (only used when authMode === "agent-platform"). */
   readonly gcpProject?: string;
   readonly gcpLocation?: string;
+  /**
+   * Optional per-profile override for OpenCode session cache warming.
+   * Defaults to `PluginConfig.allowCacheWarming` (`false`, strictly enforced disabled).
+   */
+  readonly allowCacheWarming?: boolean;
 }
 
 export interface PluginConfig {
@@ -64,6 +69,12 @@ export interface PluginConfig {
    * model turn before yielding `tool-calls` back to OpenCode.
    */
   readonly toolCallBatchMs: number;
+  /**
+   * Whether to allow OpenCode's session cache warming (`warming` / `settings.cache.warming`)
+   * for Antigravity profiles. Defaults to `false` (strictly enforced disabled) to avoid sending
+   * periodic synthetic keep-alive pings to Google Antigravity.
+   */
+  readonly allowCacheWarming: boolean;
   /**
    * Optional custom display labels keyed by Google account email (e.g. `{ "me@gmail.com": "Personal Ultra" }`).
    */
@@ -112,6 +123,7 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
     typeof raw?.toolCallBatchMs === "number" && raw.toolCallBatchMs >= 0
       ? raw.toolCallBatchMs
       : 20;
+  const allowCacheWarming = raw?.allowCacheWarming === true;
 
   const rawProfiles = Array.isArray(raw?.profiles) ? raw.profiles : undefined;
   const profiles: ProfileConfig[] = rawProfiles
@@ -135,6 +147,7 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
             geminiApiKey: typeof p.geminiApiKey === "string" ? p.geminiApiKey : undefined,
             gcpProject: typeof p.gcpProject === "string" ? p.gcpProject : undefined,
             gcpLocation: typeof p.gcpLocation === "string" ? p.gcpLocation : undefined,
+            ...(typeof p.allowCacheWarming === "boolean" ? { allowCacheWarming: p.allowCacheWarming } : {}),
           };
         })
     : [
@@ -164,9 +177,14 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
     compactionHeadroomTokens,
     maxMcpToolOutputChars,
     toolCallBatchMs,
+    allowCacheWarming,
     accountLabels,
     profiles: profiles.length > 0 ? profiles : [{ id: "default", name: "Antigravity", authMode: "oauth-personal" }],
   };
+}
+
+export function isCacheWarmingAllowed(config: PluginConfig, profile: ProfileConfig): boolean {
+  return profile.allowCacheWarming ?? config.allowCacheWarming;
 }
 
 export function profileProviderId(profile: ProfileConfig): string {
@@ -177,4 +195,144 @@ export function profileDataRoot(profile: ProfileConfig): string {
   const geminiDir = profile.geminiDir ?? path.join(os.homedir(), ".gemini");
   const appDataDir = profile.appDataDir ?? "antigravity-cli";
   return path.join(geminiDir, appDataDir);
+}
+
+/**
+ * Returns true when a profile was explicitly configured with credential/location fields
+ * in `opencode.json` (e.g. `geminiDir`, `geminiApiKey`, or `gcpProject`), as opposed to
+ * a blank fresh-install default profile.
+ */
+export function hasExplicitProfileConfig(profile: ProfileConfig): boolean {
+  return Boolean(
+    (profile.geminiDir && profile.geminiDir.trim().length > 0) ||
+      (profile.geminiApiKey && profile.geminiApiKey.trim().length > 0) ||
+      (profile.gcpProject && profile.gcpProject.trim().length > 0),
+  );
+}
+
+export interface ProviderRuntimeOverrides {
+  readonly agyPath?: string;
+  readonly agentName?: string;
+  readonly disableTelemetry?: boolean;
+  readonly authMode?: AuthMode;
+  readonly geminiDir?: string;
+  readonly appDataDir?: string;
+  readonly geminiApiKey?: string;
+  readonly gcpProject?: string;
+  readonly gcpLocation?: string;
+  readonly rpcTimeoutMs?: number;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+function asNonEmptyString(val: unknown): string | undefined {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
+}
+
+/**
+ * Extracts standard `providers.<id>` overrides passed by OpenCode in `aisdk.hook("sdk")`
+ * (`event.options`, including nested `settings`).
+ */
+export function extractProviderRuntimeOverrides(
+  options?: Readonly<Record<string, unknown>>,
+): ProviderRuntimeOverrides | undefined {
+  if (!options || typeof options !== "object") return undefined;
+  const nestedSettings =
+    options.settings && typeof options.settings === "object" && !Array.isArray(options.settings)
+      ? (options.settings as Record<string, unknown>)
+      : undefined;
+  const merged: Record<string, unknown> = { ...(nestedSettings ?? {}), ...options };
+
+  const agyPathRaw = asNonEmptyString(merged.agyPath);
+  const agentName = asNonEmptyString(merged.agentName);
+  const disableTelemetry = typeof merged.disableTelemetry === "boolean" ? merged.disableTelemetry : undefined;
+  const rawAuthMode = merged.authMode;
+  const authMode: AuthMode | undefined =
+    rawAuthMode === "oauth-personal" || rawAuthMode === "gemini-api-key" || rawAuthMode === "agent-platform"
+      ? rawAuthMode
+      : undefined;
+
+  const geminiDirRaw = asNonEmptyString(merged.geminiDir) ?? asNonEmptyString(merged.configDir);
+  const appDataDir = asNonEmptyString(merged.appDataDir);
+  const geminiApiKey = asNonEmptyString(merged.geminiApiKey) ?? asNonEmptyString(merged.apiKey);
+  const gcpProject = asNonEmptyString(merged.gcpProject) ?? asNonEmptyString(merged.project);
+  const gcpLocation = asNonEmptyString(merged.gcpLocation) ?? asNonEmptyString(merged.location);
+
+  const timeoutCandidate = merged.rpcTimeoutMs ?? merged.timeout;
+  const rpcTimeoutMs =
+    typeof timeoutCandidate === "number" && Number.isFinite(timeoutCandidate) && timeoutCandidate > 0
+      ? Math.round(timeoutCandidate)
+      : undefined;
+
+  let env: Record<string, string> | undefined;
+  if (merged.env && typeof merged.env === "object" && !Array.isArray(merged.env)) {
+    const entries = Object.entries(merged.env as Record<string, unknown>).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string",
+    );
+    if (entries.length > 0) {
+      env = Object.fromEntries(entries);
+    }
+  }
+
+  const result: ProviderRuntimeOverrides = {
+    ...(agyPathRaw ? { agyPath: expandHome(agyPathRaw) } : {}),
+    ...(agentName ? { agentName } : {}),
+    ...(disableTelemetry !== undefined ? { disableTelemetry } : {}),
+    ...(authMode ? { authMode } : {}),
+    ...(geminiDirRaw ? { geminiDir: expandHome(geminiDirRaw) } : {}),
+    ...(appDataDir ? { appDataDir } : {}),
+    ...(geminiApiKey ? { geminiApiKey } : {}),
+    ...(gcpProject ? { gcpProject } : {}),
+    ...(gcpLocation ? { gcpLocation } : {}),
+    ...(rpcTimeoutMs !== undefined ? { rpcTimeoutMs } : {}),
+    ...(env ? { env } : {}),
+  };
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+export function applyRuntimeOverrides(
+  config: PluginConfig,
+  profile: ProfileConfig,
+  overrides?: ProviderRuntimeOverrides,
+): {
+  readonly config: PluginConfig;
+  readonly profile: ProfileConfig;
+  readonly rpcTimeoutMs?: number;
+  readonly extraEnv?: Readonly<Record<string, string>>;
+} {
+  if (!overrides) {
+    return { config, profile };
+  }
+
+  const nextConfig: PluginConfig = {
+    ...config,
+    ...(overrides.agyPath ? { agyPath: overrides.agyPath } : {}),
+    ...(overrides.agentName ? { agentName: overrides.agentName } : {}),
+    ...(overrides.disableTelemetry !== undefined ? { disableTelemetry: overrides.disableTelemetry } : {}),
+  };
+
+  const inferredAuthMode: AuthMode =
+    overrides.authMode ??
+    (overrides.geminiApiKey
+      ? "gemini-api-key"
+      : overrides.gcpProject
+        ? "agent-platform"
+        : profile.authMode);
+
+  const nextProfile: ProfileConfig = {
+    ...profile,
+    authMode: inferredAuthMode,
+    ...(overrides.geminiDir ? { geminiDir: overrides.geminiDir } : {}),
+    ...(overrides.appDataDir ? { appDataDir: overrides.appDataDir } : {}),
+    ...(overrides.geminiApiKey ? { geminiApiKey: overrides.geminiApiKey } : {}),
+    ...(overrides.gcpProject ? { gcpProject: overrides.gcpProject } : {}),
+    ...(overrides.gcpLocation ? { gcpLocation: overrides.gcpLocation } : {}),
+  };
+
+  return {
+    config: nextConfig,
+    profile: nextProfile,
+    rpcTimeoutMs: overrides.rpcTimeoutMs,
+    extraEnv: overrides.env,
+  };
 }

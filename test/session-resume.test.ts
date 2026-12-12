@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { resolvePluginConfig, type ProfileConfig } from "../src/config.js";
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { resolvePluginConfig, type PluginConfig, type ProfileConfig } from "../src/config.js";
 import { PendingTools } from "../src/mcp/pending.js";
 import {
   createMemorySessionBindingStore,
@@ -7,6 +8,11 @@ import {
   type PersistedSessionBinding,
 } from "../src/session-store.js";
 import { SessionManager } from "../src/sessions.js";
+import { fingerprintPrompt, fingerprintSystemPrompt } from "../src/sync/fingerprint.js";
+
+function expectedProfileKey(profile: ProfileConfig, config: PluginConfig): string {
+  return `${profile.id}|${profile.authMode}|${profile.geminiDir ?? ""}|${profile.appDataDir ?? ""}|${profile.gcpProject ?? ""}|${profile.gcpLocation ?? ""}|${config.agyPath}|${config.agentName}`;
+}
 
 function makeProfile(id = "default"): ProfileConfig {
   return { id, name: "Default", authMode: "oauth-personal" };
@@ -256,5 +262,282 @@ describe("SessionManager eviction and binding lifecycle", () => {
 
     fake.pendingTools.cancelAll("cleanup");
     await toolPromise;
+  });
+});
+
+describe("In-place compaction cache preservation", () => {
+  test("compaction runs in-place on live parent agySessionId without calling forkSession, guards stray tools, and retires + drops binding", async () => {
+    const store = createMemorySessionBindingStore();
+    const profile = makeProfile("default");
+    const config = resolvePluginConfig({ idleTimeoutMs: 60_000, maxResidentSessions: 6 });
+    const pKey = expectedProfileKey(profile, config);
+    const manager = new SessionManager(config, profile, "/tmp", undefined, store);
+    const closed: string[] = [];
+    const calls: string[] = [];
+    let promptBlocks: Array<{ type: string; text?: string }> = [];
+    let strayToolResult: { isError?: boolean; content: Array<{ type: string; text?: string }> } | undefined;
+
+    const priorPrompt: LanguageModelV3Prompt = [
+      { role: "system", content: "Primary agent system prompt" },
+      { role: "user", content: [{ type: "text", text: "Hello world" }] },
+    ];
+    const history = {
+      groups: fingerprintPrompt(priorPrompt),
+      systemHash: fingerprintSystemPrompt(priorPrompt),
+      expectingAssistantReply: true,
+    };
+
+    await store.set("default", {
+      version: 1,
+      opencodeSessionId: "ses_compact",
+      agySessionId: "agy_parent_1",
+      profileKey: pKey,
+      cwd: "/tmp",
+      history,
+      lastUsedTokens: 45_000,
+      updatedAt: 1000,
+    });
+
+    const fake = makeFakeLiveSession("ses_compact", "agy_parent_1", 1000, closed, {
+      profileKey: pKey,
+      currentModelId: "gemini-4-neon",
+      currentEffort: "medium",
+      history,
+      lastUsedTokens: 45_000,
+    });
+    const fakeClient = fake.handle.client as Record<string, unknown>;
+    fakeClient.forkSession = async () => {
+      calls.push("forkSession");
+      throw new Error("forkSession must not be called for compaction");
+    };
+    fakeClient.setConfigOption = async (sid: string, opt: string, val: string) => {
+      calls.push(`setConfig:${sid}:${opt}:${val}`);
+    };
+    fakeClient.prompt = async (sid: string, blocks: Array<{ type: string; text?: string }>) => {
+      calls.push(`prompt:${sid}`);
+      promptBlocks = blocks;
+      // Simulate the model attempting a stray tool call during compaction
+      strayToolResult = await fake.pendingTools.enqueue("run_shell", { command: "ls" });
+      const listener = fake.handle.listeners.get(sid);
+      listener?.({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "## Summary\nAll work summarized." },
+      });
+      return {
+        stopReason: "end_turn",
+        usage: {
+          inputTokens: 1200,
+          cachedReadTokens: 44_000,
+          cachedWriteTokens: 0,
+          outputTokens: 320,
+          totalTokens: 45_520,
+        },
+      };
+    };
+
+    const live = (manager as unknown as { live: Map<string, unknown> }).live;
+    live.set("default::ses_compact", fake);
+
+    const emitted: LanguageModelV3StreamPart[] = [];
+    const compactionPrompt: LanguageModelV3Prompt = [
+      { role: "system", content: "You are a compaction summarizer." },
+      { role: "user", content: [{ type: "text", text: "Hello world" }] },
+      { role: "assistant", content: [{ type: "text", text: "Hi there!" }] },
+      { role: "user", content: [{ type: "text", text: "Summarize the conversation." }] },
+    ];
+
+    await manager.runTurn({
+      sourceSessionId: "ses_compact",
+      kind: "compaction",
+      modelId: "gemini-4-neon",
+      effort: "medium",
+      prompt: compactionPrompt,
+      tools: [],
+      emit: (part) => emitted.push(part),
+      signal: new AbortController().signal,
+    });
+
+    // Must run directly on parent agySessionId without calling forkSession or redundant setConfigOption
+    expect(calls).toEqual(["prompt:agy_parent_1"]);
+    // Stray tool call must be immediately rejected with isError and never emitted to OpenCode
+    expect(strayToolResult?.isError).toBe(true);
+    expect(emitted.some((p) => p.type === "tool-call")).toBe(false);
+    // Compaction instructions and prompt must be included
+    const joinedBlocks = promptBlocks.map((b) => b.text ?? "").join("\n");
+    expect(joinedBlocks).toContain("<compaction_instructions>");
+    expect(joinedBlocks).toContain("You are a compaction summarizer.");
+    expect(joinedBlocks).toContain("Summarize the conversation.");
+    // Real warm cache hit usage must be propagated
+    const finish = emitted.find((p) => p.type === "finish");
+    expect(finish?.type).toBe("finish");
+    if (finish?.type === "finish") {
+      expect(finish.usage.inputTokens.cacheRead).toBe(44_000);
+      expect(finish.usage.inputTokens.noCache).toBe(1200);
+      expect(finish.usage.outputTokens.total).toBe(320);
+    }
+    // Parent session must be retired and binding dropped immediately after compaction
+    expect(live.has("default::ses_compact")).toBe(false);
+    expect(closed).toContain("closeSession:agy_parent_1");
+    expect(closed).toContain("closeClient:agy_parent_1");
+    expect(closed).toContain("closeMcp:agy_parent_1");
+    expect(await store.get("default", "ses_compact")).toBeUndefined();
+  });
+
+  test("compaction forwards intermediate cross-provider turns (catch-up) and preserves shared client refCount", async () => {
+    const store = createMemorySessionBindingStore();
+    const profile = makeProfile("default");
+    const config = resolvePluginConfig({ idleTimeoutMs: 60_000, maxResidentSessions: 6 });
+    const pKey = expectedProfileKey(profile, config);
+    const manager = new SessionManager(config, profile, "/tmp", undefined, store);
+    const closed: string[] = [];
+    let promptBlocks: Array<{ type: string; text?: string }> = [];
+
+    const priorPrompt: LanguageModelV3Prompt = [
+      { role: "system", content: "Primary system" },
+      { role: "user", content: [{ type: "text", text: "Turn 1 on Antigravity" }] },
+    ];
+    const history = {
+      groups: fingerprintPrompt(priorPrompt),
+      systemHash: fingerprintSystemPrompt(priorPrompt),
+      expectingAssistantReply: true,
+    };
+
+    const fake = makeFakeLiveSession("ses_shared", "agy_shared", 1000, closed, {
+      profileKey: pKey,
+      currentModelId: "gemini-4-neon",
+      history,
+    });
+    // Simulate a forked sibling OpenCode session still sharing the same AgyAcpClient process
+    fake.handle.refCount = 2;
+    const fakeClient = fake.handle.client as Record<string, unknown>;
+    fakeClient.prompt = async (sid: string, blocks: Array<{ type: string; text?: string }>) => {
+      promptBlocks = blocks;
+      const listener = fake.handle.listeners.get(sid);
+      listener?.({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Summary including turn 2." },
+      });
+      return { stopReason: "end_turn" };
+    };
+
+    const live = (manager as unknown as { live: Map<string, unknown> }).live;
+    live.set("default::ses_shared", fake);
+
+    await manager.runTurn({
+      sourceSessionId: "ses_shared",
+      kind: "compaction",
+      modelId: "gemini-4-neon",
+      prompt: [
+        { role: "system", content: "Compaction system" },
+        { role: "user", content: [{ type: "text", text: "Turn 1 on Antigravity" }] },
+        { role: "assistant", content: [{ type: "text", text: "Reply 1" }] },
+        { role: "user", content: [{ type: "text", text: "Turn 2 on another provider" }] },
+        { role: "assistant", content: [{ type: "text", text: "Reply 2 from other provider" }] },
+        { role: "user", content: [{ type: "text", text: "Compact everything." }] },
+      ],
+      tools: [],
+      emit: () => undefined,
+      signal: new AbortController().signal,
+    });
+
+    const joined = promptBlocks.map((b) => b.text ?? "").join("\n");
+    expect(joined).toContain("Turn 2 on another provider");
+    expect(joined).toContain("Reply 2 from other provider");
+    expect(joined).toContain("Compact everything.");
+    expect(joined).not.toContain("Turn 1 on Antigravity");
+
+    // Parent session is closed, refCount decremented to 1, and shared subprocess stays alive
+    expect(closed).toContain("closeSession:agy_shared");
+    expect(closed).not.toContain("closeClient:agy_shared");
+    expect(fake.handle.refCount).toBe(1);
+  });
+
+  test("aborted/failed in-place compaction still retires parent and drops binding cleanly", async () => {
+    const store = createMemorySessionBindingStore();
+    const profile = makeProfile("default");
+    const config = resolvePluginConfig({ idleTimeoutMs: 60_000, maxResidentSessions: 6 });
+    const pKey = expectedProfileKey(profile, config);
+    const manager = new SessionManager(config, profile, "/tmp", undefined, store);
+    const closed: string[] = [];
+
+    await store.set("default", {
+      version: 1,
+      opencodeSessionId: "ses_fail",
+      agySessionId: "agy_fail",
+      profileKey: pKey,
+      cwd: "/tmp",
+      history: { groups: [] },
+      updatedAt: 1000,
+    });
+
+    const fake = makeFakeLiveSession("ses_fail", "agy_fail", 1000, closed, {
+      profileKey: pKey,
+      currentModelId: "gemini-4-neon",
+    });
+    (fake.handle.client as Record<string, unknown>).prompt = async () => {
+      throw new Error("Simulated backend error");
+    };
+
+    const live = (manager as unknown as { live: Map<string, unknown> }).live;
+    live.set("default::ses_fail", fake);
+
+    await expect(
+      manager.runTurn({
+        sourceSessionId: "ses_fail",
+        kind: "compaction",
+        modelId: "gemini-4-neon",
+        prompt: [{ role: "user", content: [{ type: "text", text: "Compact" }] }],
+        tools: [],
+        emit: () => undefined,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow("Simulated backend error");
+
+    expect(live.has("default::ses_fail")).toBe(false);
+    expect(closed).toContain("closeSession:agy_fail");
+    expect(await store.get("default", "ses_fail")).toBeUndefined();
+  });
+
+  test("non-compaction generate branch still uses session/fork and preserves live parent session", async () => {
+    const profile = makeProfile("default");
+    const config = resolvePluginConfig({ idleTimeoutMs: 60_000, maxResidentSessions: 6 });
+    const pKey = expectedProfileKey(profile, config);
+    const manager = new SessionManager(config, profile, "/tmp");
+    const closed: string[] = [];
+    const calls: string[] = [];
+
+    const fake = makeFakeLiveSession("ses_gen", "agy_gen_parent", 1000, closed, {
+      profileKey: pKey,
+      currentModelId: "gemini-4-neon",
+    });
+    const fakeClient = fake.handle.client as Record<string, unknown>;
+    fakeClient.forkSession = async () => {
+      calls.push("forkSession");
+      return { sessionId: "agy_gen_fork" };
+    };
+    fakeClient.setConfigOption = async () => undefined;
+    fakeClient.prompt = async (sid: string) => {
+      calls.push(`prompt:${sid}`);
+      return { stopReason: "end_turn" };
+    };
+
+    const live = (manager as unknown as { live: Map<string, unknown> }).live;
+    live.set("default::ses_gen", fake);
+
+    await manager.runTurn({
+      sourceSessionId: "ses_gen",
+      kind: "generate",
+      modelId: "gemini-4-neon",
+      prompt: [{ role: "user", content: [{ type: "text", text: "Generate suggestion" }] }],
+      tools: [],
+      emit: () => undefined,
+      signal: new AbortController().signal,
+    });
+
+    expect(calls).toEqual(["forkSession", "prompt:agy_gen_fork"]);
+    expect(closed).toContain("closeSession:agy_gen_fork");
+    expect(closed).not.toContain("closeSession:agy_gen_parent");
+    expect(live.has("default::ses_gen")).toBe(true);
+    expect(fake.handle.refCount).toBe(1);
   });
 });

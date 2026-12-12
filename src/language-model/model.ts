@@ -1,14 +1,18 @@
-import type {
-  LanguageModelV3,
-  LanguageModelV3CallOptions,
-  LanguageModelV3Content,
-  LanguageModelV3FinishReason,
-  LanguageModelV3FunctionTool,
-  LanguageModelV3GenerateResult,
-  LanguageModelV3StreamPart,
-  LanguageModelV3StreamResult,
-  LanguageModelV3Usage,
+import crypto from "node:crypto";
+import {
+  APICallError,
+  type LanguageModelV3,
+  type LanguageModelV3CallOptions,
+  type LanguageModelV3Content,
+  type LanguageModelV3FinishReason,
+  type LanguageModelV3FunctionTool,
+  type LanguageModelV3GenerateResult,
+  type LanguageModelV3StreamPart,
+  type LanguageModelV3StreamResult,
+  type LanguageModelV3Usage,
 } from "@ai-sdk/provider";
+import { toAntigravityApiError } from "../acp/errors.js";
+import type { ProviderRuntimeOverrides } from "../config.js";
 import type { SessionManager } from "../sessions.js";
 import {
   FORK_SESSION_HEADER,
@@ -25,6 +29,8 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
     readonly provider: string,
     readonly modelId: string,
     private readonly sessions: SessionManager,
+    private readonly overrides?: ProviderRuntimeOverrides,
+    private readonly allowCacheWarming = false,
   ) {}
 
   async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
@@ -40,6 +46,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
       outputTokens: { total: 0, text: undefined, reasoning: undefined },
     };
     let warnings: LanguageModelV3GenerateResult["warnings"] = [];
+    let response: LanguageModelV3GenerateResult["response"];
 
     const flushText = () => {
       if (currentText.length > 0) {
@@ -60,6 +67,12 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
         if (done) break;
         if (value.type === "stream-start") {
           warnings = value.warnings;
+        } else if (value.type === "response-metadata") {
+          response = {
+            ...(value.id !== undefined ? { id: value.id } : {}),
+            ...(value.timestamp !== undefined ? { timestamp: value.timestamp } : {}),
+            ...(value.modelId !== undefined ? { modelId: value.modelId } : {}),
+          };
         } else if (value.type === "text-delta") {
           flushReasoning();
           currentText += value.delta;
@@ -87,10 +100,28 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
       reader.releaseLock();
     }
 
-    return { content, finishReason, usage, warnings };
+    return { content, finishReason, usage, warnings, ...(response ? { response } : {}) };
   }
 
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
+    const headers = options.headers ?? {};
+    const kind = parseRequestKind(headers[REQUEST_KIND_HEADER]);
+    const warmingHeader = headers["x-opencode-warming"] ?? headers["X-Opencode-Warming"];
+    if (
+      !this.allowCacheWarming &&
+      (kind === "warming" || warmingHeader === "true" || warmingHeader === "1")
+    ) {
+      throw new APICallError({
+        message:
+          "Cache warming is enforced disabled for Antigravity profiles (set allowCacheWarming: true in plugin options to opt in).",
+        url: `antigravity-acp://${this.provider}/${this.modelId}`,
+        requestBodyValues: { modelId: this.modelId, kind },
+        statusCode: 400,
+        isRetryable: false,
+        data: { type: "warming_disabled", providerID: this.provider, modelID: this.modelId },
+      });
+    }
+
     const abort = new AbortController();
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal;
 
@@ -105,8 +136,6 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
           ? allFunctionTools.filter((t) => t.name === forcedToolName)
           : allFunctionTools;
 
-    const headers = options.headers ?? {};
-    const kind = parseRequestKind(headers[REQUEST_KIND_HEADER]);
     const sessionHeader = headers[SESSION_ID_HEADER];
     const forkHeader = headers[FORK_SESSION_HEADER];
 
@@ -117,7 +146,9 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
     const isBranch = kind === "compaction" || kind === "generate";
 
     let cancelled = false;
+    let metadataEmitted = false;
     let task: Promise<void> | undefined;
+    const responseId = `agy_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
@@ -134,8 +165,19 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
             toolChoice: options.toolChoice,
             responseFormat: options.responseFormat,
             signal,
+            overrides: this.overrides,
             emit: (part) => {
-              if (!cancelled) controller.enqueue(part);
+              if (cancelled) return;
+              if (!metadataEmitted && part.type !== "stream-start") {
+                metadataEmitted = true;
+                controller.enqueue({
+                  type: "response-metadata",
+                  id: responseId,
+                  timestamp: new Date(),
+                  modelId: this.modelId,
+                });
+              }
+              controller.enqueue(part);
             },
           })
           .then(
@@ -143,7 +185,11 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
               if (!cancelled) controller.close();
             },
             (err) => {
-              if (!cancelled) controller.error(err);
+              if (!cancelled) {
+                controller.error(
+                  toAntigravityApiError(err, { modelId: this.modelId, providerId: this.provider }),
+                );
+              }
             },
           );
       },

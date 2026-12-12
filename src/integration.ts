@@ -5,21 +5,129 @@ import os from "node:os";
 import path from "node:path";
 import type { ConnectionInfo } from "@opencode/client";
 import type { Plugin } from "@opencode/plugin";
+import { classifyAgyError } from "./acp/errors.js";
 import { probeProfile } from "./acp/probe.js";
-import { type PluginConfig, type ProfileConfig, profileProviderId } from "./config.js";
+import {
+  hasExplicitProfileConfig,
+  type PluginConfig,
+  type ProfileConfig,
+  profileProviderId,
+} from "./config.js";
 
 type PluginContext = Plugin.Context;
 
 export const METHOD_OAUTH_GOOGLE = "agy-oauth-google";
 export const METHOD_EXTERNAL_VERTEX = "agy-vertex";
+export const METHOD_CONFIGURED_PROFILE = "agy-configured";
 
-const MANAGED_PROFILES_ROOT = path.join(os.homedir(), ".opencode", "antigravity-profiles");
+export const ENV_API_KEY_NAMES = [
+  "GEMINI_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "GOOGLE_API_KEY",
+] as const;
+
+export const VERTEX_LOCATION_OPTIONS = [
+  { value: "global", label: "global", description: "Multi-region global endpoint (recommended)" },
+  { value: "us", label: "us", description: "United States multi-region" },
+  { value: "eu", label: "eu", description: "European Union multi-region" },
+  { value: "us-central1", label: "us-central1", description: "Iowa" },
+  { value: "us-east5", label: "us-east5", description: "Columbus" },
+  { value: "europe-west4", label: "europe-west4", description: "Netherlands" },
+  { value: "asia-southeast1", label: "asia-southeast1", description: "Singapore" },
+] as const;
+
+export interface ConnectionNeedsAuthStatus {
+  readonly status: "needs_auth";
+  readonly message: string;
+  readonly url?: string;
+}
+
+export const MANAGED_PROFILES_ROOT = path.join(os.homedir(), ".opencode", "antigravity-profiles");
+
+/**
+ * Checks whether `targetDir` is a plugin-managed isolated profile directory safe to delete on revoke:
+ * - Must resolve strictly inside `managedRoot` (never equal to root or outside via `..`)
+ * - Must NOT match any statically configured `profile.geminiDir` in `config.profiles`
+ */
+export function isSafeManagedProfileDir(
+  targetDir: unknown,
+  staticProfiles: readonly ProfileConfig[],
+  managedRoot = MANAGED_PROFILES_ROOT,
+): targetDir is string {
+  if (typeof targetDir !== "string" || targetDir.trim().length === 0) return false;
+  const root = path.resolve(managedRoot);
+  const resolved = path.resolve(targetDir);
+  if (resolved === root) return false;
+  if (!resolved.startsWith(`${root}${path.sep}`)) return false;
+
+  for (const p of staticProfiles) {
+    if (p.geminiDir && path.resolve(p.geminiDir) === resolved) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Reports or clears a connection's runtime `needs_auth` status in OpenCode so Desktop
+ * and TUI surface native "Sign in required" badges and banners.
+ */
+export async function reportConnectionStatus(
+  ctx: PluginContext,
+  integrationID: string,
+  connection: ConnectionInfo | undefined,
+  status: ConnectionNeedsAuthStatus | undefined,
+): Promise<void> {
+  if (!connection) return;
+  const statusFn = ctx.integration?.connection?.status;
+  if (typeof statusFn !== "function") return;
+  try {
+    await statusFn({
+      integrationID,
+      connection,
+      status: status as never,
+    });
+  } catch {
+    // Best-effort: host may have removed the connection concurrently.
+  }
+}
+
+/**
+ * Maps a probe or runtime failure to a native OpenCode `needs_auth` status message.
+ */
+export function buildNeedsAuthStatus(err: unknown, profile: ProfileConfig): ConnectionNeedsAuthStatus {
+  const classified = classifyAgyError(err);
+  if (classified.kind === "missing_binary") {
+    return {
+      status: "needs_auth",
+      message: "Antigravity CLI (`agy`) was not found. Install it, then reconnect.",
+      url: "https://antigravity.google",
+    };
+  }
+  if (classified.kind === "auth") {
+    const hint =
+      profile.authMode === "gemini-api-key"
+        ? "Your Gemini API key was rejected. Update the key or reconnect."
+        : profile.authMode === "agent-platform"
+          ? "Vertex AI authentication failed. Check Application Default Credentials (`gcloud auth application-default login`) and project permissions."
+          : "Antigravity sign-in is required or has expired. Reconnect with Google.";
+    return {
+      status: "needs_auth",
+      message: hint,
+    };
+  }
+  return {
+    status: "needs_auth",
+    message: classified.message || "Failed to connect to Antigravity. Reconnect to verify credentials.",
+  };
+}
 
 /**
  * Spawns unmodified `agy acp --login` inside an auto-managed isolated profile directory
  * (mirroring T3 Code's per-account isolation so users never enter a folder path).
  * Extracts the official Google OAuth URL from `agy` and pipes the user's authorization code
- * back into `agy` so `agy` itself completes the OAuth exchange and saves credentials.
+ * (or redirect URL, which `agy acp --login` natively accepts) back into `agy` so `agy` itself
+ * completes the OAuth exchange and saves credentials.
  */
 async function startAgyLoginFlow(
   agyPath: string,
@@ -154,10 +262,26 @@ export async function resolveActiveProfileWithConnection(
   baseProfile: ProfileConfig,
 ): Promise<ActiveProfileResolution> {
   const integrationID = profileProviderId(baseProfile);
-  const active = await ctx.integration.connection.active(integrationID).catch(() => undefined);
+  const active = await ctx.integration?.connection?.active?.(integrationID).catch(() => undefined);
   if (!active) return { profile: baseProfile };
 
-  const credential = await ctx.integration.connection.resolve(active).catch(() => undefined);
+  if (active.type === "env") {
+    const envName = active.name;
+    const envKey = typeof envName === "string" ? process.env[envName]?.trim() : undefined;
+    if (envKey) {
+      return {
+        profile: {
+          ...baseProfile,
+          authMode: "gemini-api-key",
+          geminiApiKey: envKey,
+        },
+        connection: active,
+      };
+    }
+    return { profile: baseProfile, connection: active };
+  }
+
+  const credential = await ctx.integration?.connection?.resolve?.(active).catch(() => undefined);
   if (!credential) return { profile: baseProfile, connection: active };
 
   if (credential.type === "key") {
@@ -190,13 +314,18 @@ export async function resolveActiveProfileWithConnection(
 
   if ((credential as { type?: string }).type === "external") {
     const ext = credential as {
+      methodID?: unknown;
       values?: Record<string, unknown>;
       metadata?: Record<string, unknown>;
       gcpProject?: unknown;
       gcpLocation?: unknown;
     };
+    if (ext.methodID === METHOD_CONFIGURED_PROFILE) {
+      return { profile: baseProfile, connection: active };
+    }
     const src = ext.values ?? ext.metadata ?? ext;
-    const gcpProject = typeof src.gcpProject === "string" && src.gcpProject.trim() ? src.gcpProject.trim() : baseProfile.gcpProject;
+    const gcpProject =
+      typeof src.gcpProject === "string" && src.gcpProject.trim() ? src.gcpProject.trim() : baseProfile.gcpProject;
     const gcpLocation =
       typeof src.gcpLocation === "string" && src.gcpLocation.trim()
         ? src.gcpLocation.trim()
@@ -222,12 +351,96 @@ export async function resolveActiveProfile(
   return (await resolveActiveProfileWithConnection(ctx, baseProfile)).profile;
 }
 
+function configuredSyncStorageKey(profile: ProfileConfig): string {
+  return `configured-conn-synced:${profile.id}:${profile.authMode}:${profile.geminiDir ?? ""}:${profile.gcpProject ?? ""}`;
+}
+
+const inFlightConfiguredSync = new Map<string, Promise<void>>();
+
+/**
+ * Ensures pre-configured `opencode.json` profiles (with explicit `geminiDir`, `geminiApiKey`,
+ * or `gcpProject`) appear as real connected integrations across Desktop Settings, TUI `/connect`,
+ * `/api/integration`, and `opencode auth list`. Runs at most once per profile config so if the
+ * user explicitly disconnects it later, it is not recreated on restart, and deduplicates
+ * concurrent multi-location startups so duplicate external credentials are never created.
+ */
+export async function ensureConfiguredProfileConnection(
+  ctx: PluginContext,
+  profile: ProfileConfig,
+): Promise<void> {
+  if (!hasExplicitProfileConfig(profile)) return;
+  const integrationID = profileProviderId(profile);
+  const connectExternal = ctx.integration?.connect?.external;
+  if (typeof connectExternal !== "function") return;
+
+  const syncKey = configuredSyncStorageKey(profile);
+  const lockKey = `${integrationID}:${syncKey}`;
+
+  const existingTask = inFlightConfiguredSync.get(lockKey);
+  if (existingTask) {
+    await existingTask;
+    return;
+  }
+
+  const task = (async () => {
+    const alreadySynced = await ctx.storage?.get?.(syncKey).catch(() => undefined);
+    if (alreadySynced) return;
+
+    const active = await ctx.integration?.connection?.active?.(integrationID).catch(() => undefined);
+    if (active) {
+      await ctx.storage?.set?.(syncKey, true).catch(() => undefined);
+      return;
+    }
+
+    // Check whether another location or earlier startup already created a connection for this integration.
+    const integrationInfo = await (
+      ctx.integration as { get?: (input: { integrationID: string }) => Promise<{ connections?: readonly unknown[] } | undefined> }
+    )?.get?.({ integrationID }).catch(() => undefined);
+    if (Array.isArray(integrationInfo?.connections) && integrationInfo.connections.length > 0) {
+      await ctx.storage?.set?.(syncKey, true).catch(() => undefined);
+      return;
+    }
+
+    // Verify the pre-configured profile dir actually exists on disk before creating a connection.
+    if (profile.geminiDir) {
+      const exists = await fs
+        .access(profile.geminiDir)
+        .then(() => true)
+        .catch(() => false);
+      if (!exists) return;
+    }
+
+    const label =
+      profile.label ??
+      (profile.gcpProject ? `Vertex (${profile.gcpProject})` : profile.name);
+
+    try {
+      await connectExternal({
+        integrationID: integrationID as never,
+        methodID: METHOD_CONFIGURED_PROFILE as never,
+        label,
+      });
+      await ctx.storage?.set?.(syncKey, true).catch(() => undefined);
+    } catch {
+      // Non-fatal: host may not support external connection auto-sync.
+    }
+  })().finally(() => {
+    if (inFlightConfiguredSync.get(lockKey) === task) {
+      inFlightConfiguredSync.delete(lockKey);
+    }
+  });
+
+  inFlightConfiguredSync.set(lockKey, task);
+  await task;
+}
+
 /**
  * Registers OpenCode Provider Settings integration methods so users can connect
  * multiple Google accounts directly from OpenCode (Rune) UI with zero folder-path setup:
- * - Sign in with Google (auto-creates an isolated profile dir per account, labels by email + optional custom label)
- * - Gemini API Key
- * - Gemini Enterprise / Vertex AI (ADC)
+ * - Sign in with Google (auto-creates an isolated profile dir per account, labels by email + optional custom label, cleans up on revoke)
+ * - Gemini API Key + Environment variables (GEMINI_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY / GOOGLE_API_KEY)
+ * - Gemini Enterprise / Vertex AI (ADC) with native region combobox
+ * - Configured profile (when pre-configured in opencode.json)
  */
 export async function registerProfileIntegration(
   ctx: PluginContext,
@@ -297,6 +510,12 @@ export async function registerProfileIntegration(
           },
         };
       },
+      revoke: async (credential) => {
+        const meta = (credential as { metadata?: Record<string, unknown> }).metadata;
+        const geminiDir = meta?.geminiDir;
+        if (!isSafeManagedProfileDir(geminiDir, config.profiles)) return;
+        await fs.rm(path.resolve(geminiDir), { recursive: true, force: true });
+      },
       label: (credential) => {
         const meta = (credential as { metadata?: Record<string, unknown> }).metadata;
         const email = typeof meta?.email === "string" ? meta.email : undefined;
@@ -323,6 +542,14 @@ export async function registerProfileIntegration(
     editor.method.update({
       integrationID,
       method: {
+        type: "env",
+        names: ENV_API_KEY_NAMES,
+      },
+    });
+
+    editor.method.update({
+      integrationID,
+      method: {
         id: METHOD_EXTERNAL_VERTEX,
         type: "external",
         label: "Gemini Enterprise / Vertex AI (ADC)",
@@ -331,17 +558,33 @@ export async function registerProfileIntegration(
             key: "gcpProject",
             type: "string",
             title: "Google Cloud Project ID",
+            description: "Google Cloud project ID with Vertex AI enabled (uses Application Default Credentials).",
+            placeholder: "my-gcp-project",
             required: true,
           },
           {
             key: "gcpLocation",
             type: "string",
             title: "Location",
+            description: "Vertex AI region or global endpoint.",
             default: "global",
             placeholder: "global",
+            custom: true,
+            options: [...VERTEX_LOCATION_OPTIONS],
           },
         ],
       },
     });
+
+    if (hasExplicitProfileConfig(profile)) {
+      editor.method.update({
+        integrationID,
+        method: {
+          id: METHOD_CONFIGURED_PROFILE,
+          type: "external",
+          label: `Configured profile (${profile.label ?? profile.name})`,
+        },
+      });
+    }
   });
 }

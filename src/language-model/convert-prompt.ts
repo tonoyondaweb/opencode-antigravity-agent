@@ -154,6 +154,16 @@ export function extractTrailingToolResults(prompt: LanguageModelV3Prompt): Extra
             content.push({ type: "image", data: item.data, mimeType: item.mediaType });
           } else if (item.type === "file-data" && item.mediaType.startsWith("audio/")) {
             content.push({ type: "audio", data: item.data, mimeType: item.mediaType });
+          } else if (item.type === "file-data" && item.mediaType === "application/pdf") {
+            const name = "filename" in item && typeof item.filename === "string" ? item.filename : "document.pdf";
+            content.push({
+              type: "resource",
+              resource: {
+                uri: `file:///${encodeURIComponent(name)}`,
+                mimeType: "application/pdf",
+                blob: item.data,
+              },
+            });
           } else if (item.type === "image-url") {
             content.push({ type: "text", text: `[image-url: ${item.url}]` });
           } else if (item.type === "file-url") {
@@ -363,6 +373,15 @@ export function convertPromptSliceToAcp(
           blocks.push({ type: "image", data: base64, mimeType: part.mediaType });
         } else if (base64 && part.mediaType.startsWith("audio/")) {
           blocks.push({ type: "audio", data: base64, mimeType: part.mediaType });
+        } else if (base64 && part.mediaType === "application/pdf") {
+          blocks.push({
+            type: "resource",
+            resource: {
+              uri: `file:///${encodeURIComponent(part.filename ?? "document.pdf")}`,
+              mimeType: "application/pdf",
+              blob: base64,
+            },
+          });
         } else {
           blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? part.mediaType}]` });
         }

@@ -1,5 +1,10 @@
 import type { Plugin } from "@opencode/plugin";
-import { type ProfileConfig, profileProviderId, PROVIDER_PACKAGE } from "./config.js";
+import {
+  extractProviderRuntimeOverrides,
+  type ProfileConfig,
+  profileProviderId,
+  PROVIDER_PACKAGE,
+} from "./config.js";
 import { AntigravityLanguageModel } from "./language-model/model.js";
 import {
   FORK_SESSION_HEADER,
@@ -10,21 +15,61 @@ import type { SessionManager } from "./sessions.js";
 
 type PluginContext = Plugin.Context;
 
+function shouldDisableRetry(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const rec = error as Record<string, unknown>;
+    const status =
+      typeof rec.status === "number"
+        ? rec.status
+        : typeof rec.statusCode === "number"
+          ? rec.statusCode
+          : undefined;
+    if (status === 400 || status === 401 || status === 403 || status === 404 || status === 429) {
+      return true;
+    }
+    if (rec.isRetryable === false) {
+      return true;
+    }
+    const type = typeof rec.type === "string" ? rec.type.toLowerCase() : "";
+    if (type === "aborted" || type === "auth" || type === "rate_limit" || type === "quota") {
+      return true;
+    }
+  }
+
+  const msg =
+    typeof (error as { message?: unknown })?.message === "string"
+      ? (error as { message: string }).message
+      : JSON.stringify(error ?? "");
+  return /(quota|rate limit|not logged in|not authenticated|authentication required|authentication failed|unauthorized|forbidden|aborted|cancelled)/i.test(msg);
+}
+
+export interface RegisterProfileHooksOptions {
+  /** Whether OpenCode cache warming is permitted for this profile (defaults to `false`). */
+  readonly allowCacheWarming?: boolean;
+}
+
 export async function registerProfileHooks(
   ctx: PluginContext,
   profile: ProfileConfig,
   sessions: SessionManager,
+  options?: RegisterProfileHooksOptions,
 ): Promise<void> {
   const providerID = profileProviderId(profile);
+  const allowCacheWarming = options?.allowCacheWarming === true;
 
-  // 1. Supply our LanguageModelV3 adapter for this Antigravity profile.
+  // 1. Supply our LanguageModelV3 adapter for this Antigravity profile, honoring standard
+  //    `providers.<id>` overrides (`event.options`) just like native OpenCode providers.
   await ctx.aisdk.hook(
     "sdk",
     (event) => {
       if (event.package !== PROVIDER_PACKAGE) return;
       if (event.model.providerID !== providerID) return;
+      const overrides = extractProviderRuntimeOverrides(
+        event.options as Readonly<Record<string, unknown>> | undefined,
+      );
       event.sdk = {
-        languageModel: (modelID: string) => new AntigravityLanguageModel(providerID, modelID, sessions),
+        languageModel: (modelID: string) =>
+          new AntigravityLanguageModel(providerID, modelID, sessions, overrides, allowCacheWarming),
       };
     },
     { providerID: providerID as never },
@@ -47,16 +92,12 @@ export async function registerProfileHooks(
     { providerID: providerID as never },
   );
 
-  // 3. Disable OpenCode retries for quota/rate-limit/auth/abort errors (where Antigravity already
-  //    handles backoff or retrying won't help), while allowing OpenCode to retry transient errors.
+  // 3. Disable OpenCode retries for structured non-retryable / quota / rate-limit / auth / abort errors
+  //    (where Antigravity already handles backoff or retrying won't help), while allowing transient retries.
   await ctx.session.hook(
     "retry",
     (event) => {
-      const msg =
-        typeof (event.error as { message?: unknown })?.message === "string"
-          ? (event.error as { message: string }).message
-          : JSON.stringify(event.error ?? "");
-      if (/(quota|rate limit|not logged in|unauthorized|forbidden|aborted|cancelled)/i.test(msg)) {
+      if (shouldDisableRetry(event.error)) {
         event.decision = { retry: false };
       }
     },

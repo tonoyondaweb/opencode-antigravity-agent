@@ -1,8 +1,11 @@
 import { Plugin } from "@opencode/plugin";
-import { profileProviderId, resolvePluginConfig } from "./config.js";
+import { isCacheWarmingAllowed, profileProviderId, resolvePluginConfig } from "./config.js";
 import { registerProfileHooks } from "./hooks.js";
 import {
+  buildNeedsAuthStatus,
+  ensureConfiguredProfileConnection,
   registerProfileIntegration,
+  reportConnectionStatus,
   resolveActiveProfile,
   resolveActiveProfileWithConnection,
 } from "./integration.js";
@@ -20,26 +23,84 @@ export default Plugin.define({
     const bindingStore = createPluginSessionBindingStore(ctx.storage);
     const managers = new Map<string, SessionManager>();
     const refreshers = new Map<string, () => Promise<void>>();
+    const warmingEnforcers: Array<() => Promise<void>> = [];
+    const providerDisposers: Array<() => Promise<void>> = [];
 
     await Promise.all(
       config.profiles.map(async (profile) => {
+        const providerID = profileProviderId(profile);
+        const allowCacheWarming = isCacheWarmingAllowed(config, profile);
         const resolveProfile = () => resolveActiveProfile(ctx, profile);
         const resolveActive = () => resolveActiveProfileWithConnection(ctx, profile);
-        const sessions = new SessionManager(config, profile, ctx.location.directory, resolveProfile, bindingStore);
+        let hasReportedAuthError = false;
+
+        const sessions = new SessionManager(config, profile, ctx.location.directory, resolveProfile, bindingStore, {
+          onAuthError: async (err) => {
+            hasReportedAuthError = true;
+            const active = await resolveActive();
+            await reportConnectionStatus(
+              ctx,
+              providerID,
+              active.connection,
+              buildNeedsAuthStatus(err, active.profile),
+            );
+          },
+          onTurnSuccess: async () => {
+            if (!hasReportedAuthError) return;
+            hasReportedAuthError = false;
+            const active = await resolveActive();
+            await reportConnectionStatus(ctx, providerID, active.connection, undefined);
+          },
+        });
         managers.set(profile.id, sessions);
 
-        const { refresh } = await registerProfileProvider(ctx, config, profile, resolveActive);
-        refreshers.set(profileProviderId(profile), refresh);
+        // Register integration methods and sync any pre-configured opencode.json profile connection
+        // before registering the provider so sourceConnection & connection status are immediately active.
+        let triggerRefresh: (() => Promise<void>) | undefined;
+        await registerProfileIntegration(ctx, config, profile, async () => {
+          await triggerRefresh?.();
+        });
+        await ensureConfiguredProfileConnection(ctx, profile);
 
-        await registerProfileIntegration(ctx, config, profile, refresh);
-        await registerProfileHooks(ctx, profile, sessions);
+        const { refresh, enforceCacheWarming, dispose } = await registerProfileProvider(
+          ctx,
+          config,
+          profile,
+          resolveActive,
+        );
+        triggerRefresh = refresh;
+        refreshers.set(providerID, refresh);
+        if (!allowCacheWarming) {
+          warmingEnforcers.push(enforceCacheWarming);
+        }
+        providerDisposers.push(dispose);
+
+        await registerProfileHooks(ctx, profile, sessions, { allowCacheWarming });
       }),
     );
 
     const quotaService = await registerQuotaAdvertisement(ctx, config, (p) => resolveActiveProfile(ctx, p));
 
-    // Clean up live `agy acp` sessions on session deletion and refresh models/quota on account switches.
     const abortEvents = new AbortController();
+    const runWarmingEnforcers = async () => {
+      if (warmingEnforcers.length === 0 || abortEvents.signal.aborted) return;
+      await Promise.allSettled(warmingEnforcers.map((fn) => fn()));
+    };
+
+    // Re-check cache warming enforcement once post-boot plugins (e.g. `opencode.config.provider`)
+    // have finished registering their config overlays.
+    const postBootEnforceTimer =
+      warmingEnforcers.length > 0
+        ? setTimeout(() => {
+            if (!abortEvents.signal.aborted) {
+              void runWarmingEnforcers();
+            }
+          }, 0)
+        : undefined;
+    postBootEnforceTimer?.unref?.();
+
+    // Clean up live `agy acp` sessions on session deletion, enforce cache warming policy across
+    // config reloads, and refresh models/quota on account switches.
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
@@ -48,12 +109,16 @@ export default Plugin.define({
             "session.idle",
             "session.execution.interrupted",
             "session.execution.failed",
+            "provider.updated",
+            "model.updated",
             "credential.switched",
             "credential.updated",
           ],
         })) {
           if (abortEvents.signal.aborted) break;
-          if (event.type === "session.deleted") {
+          if (event.type === "provider.updated" || event.type === "model.updated") {
+            await runWarmingEnforcers();
+          } else if (event.type === "session.deleted") {
             const sessionID = (event.data as { sessionID?: string } | undefined)?.sessionID;
             if (!sessionID) continue;
             await Promise.all([...managers.values()].map((m) => m.retire(sessionID, { dropBinding: true })));
@@ -101,7 +166,9 @@ export default Plugin.define({
     })();
 
     return async () => {
+      if (postBootEnforceTimer) clearTimeout(postBootEnforceTimer);
       abortEvents.abort();
+      await Promise.allSettled(providerDisposers.map((fn) => fn()));
       await quotaService.dispose();
       await Promise.all([...managers.values()].map((m) => m.closeAll()));
     };
@@ -110,6 +177,7 @@ export default Plugin.define({
 
 export * from "./config.js";
 export { AgyAcpClient } from "./acp/client.js";
+export { classifyAgyError, parseRetryAfterMs, toAntigravityApiError } from "./acp/errors.js";
 export { probeProfile } from "./acp/probe.js";
 export {
   fetchProfileQuota,
