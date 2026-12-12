@@ -1,67 +1,207 @@
 # opencode-antigravity-agent
 
-Standalone **OpenCode v2.5+** plugin (`@opencode/plugin`) that drives Google Antigravity through the unmodified local **`agy acp`** runtime while keeping **tool execution, permissions, compaction, and session history on OpenCode’s side**.
+Standalone **OpenCode v2.5+** server plugin (`@opencode/plugin`) that integrates Google Antigravity models into OpenCode through the unmodified local `agy acp` CLI while keeping **tool execution, permissions, compaction, and session history owned by OpenCode**.
 
-## Architecture
+## What This Plugin Provides
 
-Mirrors OpenCode’s native `claude-agent` plugin architecture:
+### Native OpenCode Provider & Model Integration
+- **Dynamic model discovery**: Probes `agy acp` per profile to discover available models, reasoning effort levels (`variants`), and context windows, backed by a 60-minute warm catalog cache with in-flight probe deduplication.
+- **Full OpenCode model metadata**: Populates `type: "chat"`, `family`, release timestamps, multimodal inputs (`text`, `image`, `audio`, `pdf`), `settings` (`compaction: { type: "summary" }`, `cache.ttl: "5m"`), headroom-adjusted `limit.{context, input, output}`, and `compatibility` flags (`supportsEffortUpdates`, `supportsSystemUpdates`, `streamUsage`, `requireFinishReason`).
+- **Subscription vs. billed pricing**: Subscription OAuth profiles report empty cost arrays; billed Gemini API Key and Vertex AI profiles inherit canonical `models.dev` pricing from OpenCode's reference catalogs when available.
+- **`LanguageModelV3` & error parity**: Emits `stream-start`, `response-metadata`, streaming text/reasoning/tool-call parts, accurate single-step usage accounting, and structured `APICallError` responses (classifying auth `401`, rate-limit/quota `429` with `Retry-After`, and non-retryable errors).
 
-1. **Unmodified `agy acp` subprocess (`--process-per-session --include-default-customizations=false --agent opencode-bridge`)**
-   - Uses a minimal custom agent (`.agent.md` with `tools: []`, `inheritCustomizations: false`, `excludeDefaultComponents: true`) so Antigravity’s built-in tools and default prompt blocks stay out of the way.
-   - Authentication stays completely inside `agy`—no OAuth token extraction or raw LLM proxying.
-2. **OpenCode-owned tools via local HTTP MCP (`PendingTools` bridge)**
-   - Exposes OpenCode’s active `options.tools` on `127.0.0.1:0` and passes it in `session/new` (`mcpServers`).
-   - When Antigravity calls a tool, the MCP handler pauses while OpenCode runs the tool natively (permissions, diffs, snapshots, DB persistence) and resumes the open `agy acp` turn with the tool result.
-   - Keeps the advertised core tool schema stable across `build` ↔ `plan` switches (gating inactive tools in `tools/call`) to preserve LLM prompt cache.
-3. **100% OpenCode-owned compaction & `session/fork` branching**
-   - Relays live `usage_update` (`used`, `size`) to OpenCode and advertises `contextWindow - compactionHeadroomTokens` so OpenCode always triggers compaction before Antigravity’s internal ceiling.
-   - Uses native `session/fork` for `compaction` and `generate` branches to reuse prompt cache.
-   - Detects compacted/rewritten histories via `SyncDecision` and rotates to a fresh `agy acp` session seeded with OpenCode’s compacted summary.
-4. **Multi-profile support**
-   - Supports multiple isolated `agy` profiles (`oauth-personal` via `--gemini-dir` / `--app-data-dir`, `gemini-api-key`, and `agent-platform` / Vertex ADC).
+### Authentication & Multi-Profile Isolation
+- **Sign in with Google (OAuth)**: Interactive `agy acp --login` flow directly from OpenCode's provider settings. Automatically creates an isolated profile directory under `~/.opencode/antigravity-profiles/<id>`, labels connections by account email/tier (with optional custom `accountLabels`), and cleans up managed directories on revoke.
+- **Gemini API Key**: Supports direct keys and standard environment variables (`GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `GOOGLE_API_KEY`).
+- **Gemini Enterprise / Vertex AI**: Supports Google Cloud Application Default Credentials (ADC) with a region selector.
+- **Pre-configured profiles**: Explicit `opencode.json` profiles (with `geminiDir`, `geminiApiKey`, or `gcpProject`) are automatically registered as connected integrations with singleflight deduplication across concurrent OpenCode locations.
+- **Live auth health**: Reports `needs_auth` connection status when credentials expire or probes fail, and clears it automatically once a probe or turn succeeds.
 
-## Quick Start
+### OpenCode-Owned Tool Execution (Local HTTP MCP Bridge)
+- **Isolated bridge agent**: Generates a minimal `.agent.md` (`tools: []`, `inheritCustomizations: false`, `excludeDefaultComponents: true`) and launches `agy acp` with `--agent <agentName>` so Antigravity's built-in tools and default prompt components stay disabled.
+- **Loopback MCP server**: Exposes OpenCode's active `LanguageModelV3` function tools over an ephemeral `127.0.0.1` Streamable HTTP MCP server (`PendingTools` bridge). When the model invokes a tool, the MCP call pauses while OpenCode executes it natively (with OpenCode's permissions, diffs, and persistence) and resumes the open ACP turn with the tool result.
+- **Prompt-cache & output hygiene**: Keeps the advertised core tool schema stable across mode switches (gating inactive tools at call time), batches concurrent parallel tool calls (`toolCallBatchMs`), and spills oversized text tool results to temporary files with a preview (`maxMcpToolOutputChars`).
 
-```bash
-# 1. Build & test
-bun install
-bun run typecheck
-bun test
-bun run build
-```
+### Session Lifecycle, Resume, & Compaction
+- **Persistent session resume & worker eviction**: Persists OpenCode-to-ACP session bindings so idle or LRU-evicted `agy acp` workers (`idleTimeoutMs`, `maxResidentSessions`) reattach transparently via `session/resume` on the next turn.
+- **Subagent & interrupt cleanup**: Retires subagent workers immediately on idle and reaps paused/in-flight turns on `session.deleted`, `session.execution.interrupted`, and `session.execution.failed`.
+- **History sync & incremental system updates**: Compares OpenCode's message history against the live ACP session (`SyncDecision`) to handle normal continuations, inline `<system-update>` delivery, forks, rewinds, and post-compaction session rotation.
+- **OpenCode-owned compaction**: Advertises `contextWindow - compactionHeadroomTokens` so OpenCode triggers compaction before Antigravity's internal ceiling. Runs compaction turns in-place on the live or resumed ACP session (preserving KV cache and rejecting any stray tool calls) and retires the pre-compaction worker afterward. Auxiliary `generate` branches use native `session/fork` when available.
 
-### Example OpenCode Plugin Configuration
+### Enforced Cache-Warming Policy
+- By default (`allowCacheWarming: false`), the plugin enforces `settings.cache.warming = false` on all Antigravity providers and models—overriding top-level `warming`, `providers.<id>.settings.cache.warming`, and per-model warming overlays across config reloads—and rejects explicitly tagged warming requests before spawning `agy acp`.
+- Can be opted into globally (`allowCacheWarming: true`) or per profile (`profile.allowCacheWarming`).
+
+### Quota Inspection (Tool, Command, & Plugin RPC)
+- **`antigravity_quota` tool**: Inspects per-account 5-hour and weekly quota remaining and reset times.
+- **`/antigravity-quota` slash command**: Prints a formatted per-account quota report directly in chat (accepts an optional profile ID or name).
+- **`antigravity.quota` Plugin RPC (`opencode-antigravity-agent/rpc`)**: Exposes `AntigravityQuotaRpc` (`list` method and `updated` event) with 60-second stale-while-revalidate (SWR) caching, singleflight deduplication, background pre-warming, and throttled post-turn refreshes so TUI/GUI panels can read quotas without duplicating `agy usage --json` calls.
+
+## Requirements
+
+- **OpenCode** `>= 2.5.0`
+- Unmodified local **`agy`** CLI binary (resolved from `agyPath`, `OPENCODE_AGY_PATH`, or `~/.local/bin/agy`)
+
+## Configuration
+
+Add the plugin to `~/.config/opencode/opencode.json` (or a project `opencode.json`):
+
+### Minimal Setup (Sign in via OpenCode UI)
 
 ```jsonc
 {
-  "plugin": [
-    [
-      "file:///Users/tonoy/workspace/opencode-antigravity-agent",
-      {
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "file:///path/to/opencode-antigravity-agent"
+    }
+  ]
+}
+```
+
+Open OpenCode's provider settings (or run `/connect`), select **Antigravity**, and sign in with Google, an API key, or Vertex AI.
+
+### Multi-Profile Setup
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "file:///path/to/opencode-antigravity-agent",
+      "options": {
         "agyPath": "~/.local/bin/agy",
         "compactionHeadroomTokens": 64000,
+        "allowCacheWarming": false,
+        "accountLabels": {
+          "you@example.com": "Personal"
+        },
         "profiles": [
-          {
-            "id": "default",
-            "name": "Antigravity (Default)",
-            "authMode": "oauth-personal"
-          },
           {
             "id": "work",
             "name": "Antigravity (Work)",
+            "label": "Work",
             "authMode": "oauth-personal",
-            "geminiDir": "~/.gemini-profiles/work",
+            "geminiDir": "~/.opencode/antigravity-profiles/work",
             "appDataDir": "antigravity-acp"
           },
           {
             "id": "api-key",
-            "name": "Antigravity (Gemini API Key)",
+            "name": "Antigravity (API Key)",
             "authMode": "gemini-api-key",
-            "geminiApiKey": "${GEMINI_API_KEY}"
+            "geminiApiKey": "{env:GEMINI_API_KEY}"
+          },
+          {
+            "id": "vertex",
+            "name": "Antigravity (Vertex)",
+            "authMode": "agent-platform",
+            "gcpProject": "my-gcp-project",
+            "gcpLocation": "global"
           }
         ]
       }
-    ]
+    }
   ]
 }
+```
+
+Profile `id: "default"` registers provider ID `antigravity-agent`; named profiles register `antigravity-agent:<id>` (for example, `antigravity-agent:work`).
+
+### Plugin Options (`PluginConfig`)
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `agyPath` | `string` | `$OPENCODE_AGY_PATH` or `~/.local/bin/agy` | Path to the unmodified `agy` binary. |
+| `agentName` | `string` | `"opencode-bridge"` | Custom agent name written under `<geminiDir>/config/agents/` and passed to `agy acp --agent`. |
+| `disableTelemetry` | `boolean` | `false` | Passes `--disable-telemetry` to `agy acp`. |
+| `idleTimeoutMs` | `number` | `900000` (15m) | Idle duration before retiring a resident `agy acp` worker (later resumed via `session/resume`). `0` disables time-based eviction. |
+| `maxResidentSessions` | `number` | `6` | Maximum resident `agy acp` workers kept in memory per profile (LRU eviction). `0` for unlimited. |
+| `compactionHeadroomTokens` | `number` | `64000` | Safety margin subtracted from reported context window when advertising `limit.context`. |
+| `maxMcpToolOutputChars` | `number` | `8000` | Max characters for a single MCP text tool result before spilling overflow to a temp file with preview. `0` disables spilling. |
+| `toolCallBatchMs` | `number` | `20` | Batching window (ms) for grouping concurrent parallel MCP tool calls emitted in the same turn. |
+| `allowCacheWarming` | `boolean` | `false` | When `false`, enforces `settings.cache.warming = false` across provider/model transforms and blocks warming requests. Set `true` to opt in. |
+| `accountLabels` | `Record<string, string>` | `{}` | Custom display labels keyed by Google account email (case-insensitive). |
+| `profiles` | `ProfileConfig[]` | 1 `default` profile | Configured Antigravity profiles. |
+
+### Profile Options (`ProfileConfig`)
+
+| Option | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | Unique profile ID (`"default"` maps to `antigravity-agent`; others map to `antigravity-agent:<id>`). |
+| `name` | `string` | Display name shown in OpenCode. |
+| `label` | `string` | Optional short account label (inferred from parenthesized suffix in `name` if omitted). |
+| `authMode` | `"oauth-personal" \| "gemini-api-key" \| "agent-platform"` | Authentication mode for this profile (default: `"oauth-personal"`). |
+| `geminiDir` | `string` | Isolated Gemini config directory passed via `--gemini-dir`. |
+| `appDataDir` | `string` | Isolated app data subdirectory passed via `--app-data-dir`. |
+| `geminiApiKey` | `string` | API key used when `authMode` is `"gemini-api-key"`. |
+| `gcpProject` | `string` | Google Cloud project ID used when `authMode` is `"agent-platform"`. |
+| `gcpLocation` | `string` | Google Cloud region/location (e.g. `"global"`, `"us-central1"`) for `"agent-platform"`. |
+| `allowCacheWarming` | `boolean` | Optional per-profile override for `PluginConfig.allowCacheWarming`. |
+
+### Standard `providers.<id>` Runtime Overrides
+
+OpenCode provider-level overrides configured under `providers.<providerID>.settings` are also honored at runtime:
+
+- `agyPath`, `agentName`, `disableTelemetry`
+- `authMode`, `geminiDir` (or `configDir`), `appDataDir`
+- `geminiApiKey` (or `apiKey`), `gcpProject` (or `project`), `gcpLocation` (or `location`)
+- `rpcTimeoutMs` (or `timeout`)
+- `env` (`Record<string, string>` merged into the `agy acp` subprocess environment)
+
+## Consuming Quota RPC from Another Plugin
+
+Other OpenCode server or UI plugins can import the typed RPC contract from `opencode-antigravity-agent/rpc`:
+
+```ts
+import { AntigravityQuotaRpc } from "opencode-antigravity-agent/rpc";
+
+const snapshot = await ctx.rpc.call(AntigravityQuotaRpc, "list", {
+  profileId: "work", // optional
+  refresh: false,    // optional: true bypasses the 60s SWR cache
+});
+```
+
+Listen for background updates via the `updated` event (`{ profileId?: string, fetchedAt: number }`).
+
+## Source Layout
+
+```text
+src/
+├── index.ts                     # Plugin entrypoint, lifecycle wiring, event subscriptions
+├── config.ts                    # PluginConfig / ProfileConfig parsing & provider runtime overrides
+├── provider.ts                  # Model catalog probing, caching, metadata, & cache-warming enforcement
+├── integration.ts               # OAuth, API key, env, Vertex AI, & pre-configured profile integrations
+├── hooks.ts                     # aisdk("sdk"), session("model.request"), retry, & idle hooks
+├── sessions.ts                  # SessionManager: worker lifecycle, resume, compaction, fork, & LRU/idle eviction
+├── session-store.ts             # Persisted OpenCode <-> ACP session bindings
+├── quota.ts                     # antigravity_quota tool, /antigravity-quota command, & SWR quota service
+├── rpc.ts                       # AntigravityQuotaRpc definition (exported as ./rpc)
+├── acp/
+│   ├── agent-file.ts            # Minimal isolated bridge .agent.md generator
+│   ├── client.ts                # JSON-RPC 2.0 client over unmodified agy acp stdio
+│   ├── errors.ts                # ACP error classification -> structured APICallError
+│   ├── probe.ts                 # Model/effort/context probing & login flow helpers
+│   ├── quota.ts                 # agy usage --json runner & report formatter
+│   └── types.ts                 # ACP protocol types
+├── language-model/
+│   ├── model.ts                 # LanguageModelV3 adapter (doStream / doGenerate / response-metadata)
+│   ├── convert-prompt.ts        # LanguageModelV3Prompt -> ACP blocks & inline <system-update> extraction
+│   ├── convert-stream.ts        # ACP session updates & usage -> LanguageModelV3StreamPart
+│   └── request-kind.ts          # RequestKind & internal header constants
+├── mcp/
+│   ├── server.ts                # Loopback Streamable HTTP MCP server for OpenCode tools
+│   ├── pending.ts               # PendingTools pause/resume bridge & parallel tool batching
+│   └── names.ts                 # Stable MCP tool naming helpers
+└── sync/
+    ├── decide.ts                # History sync decisions (continue, fork, compact-rotate, rewind)
+    └── fingerprint.ts           # Deterministic message history fingerprinting
+```
+
+## Development
+
+```bash
+bun install
+bun run typecheck
+bun test
+bun run build
 ```
