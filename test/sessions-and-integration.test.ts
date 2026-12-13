@@ -50,6 +50,8 @@ describe("Integration & Bridge Agent & Parallel Tool Calls", () => {
       expect(content).toContain("tools: []");
       expect(content).toContain("excludeDefaultComponents: false");
       expect(content).toContain("opencode_");
+      expect(content).toContain("mcp_opencode_*");
+      expect(content).toContain("manage_task");
       expect(content).not.toContain("You are operating inside OpenCode");
       expect(content).not.toContain("NEVER call Antigravity");
 
@@ -131,5 +133,130 @@ describe("Integration & Bridge Agent & Parallel Tool Calls", () => {
     // Clean up pending promises
     pendingTools.cancelAll("done");
     await Promise.all([p1, p2]);
+  });
+
+  test("SessionManager.tryRewindLiveSession forks with messageId, locks mode to default, and truncates history", async () => {
+    const config = resolvePluginConfig({});
+    const profile = config.profiles[0]!;
+    const manager = new SessionManager(config, profile, process.cwd());
+
+    const forkCalls: unknown[] = [];
+    const setModeCalls: Array<{ sid: string; mode: string }> = [];
+    const closedSessions: string[] = [];
+    const listeners = new Map<string, unknown>();
+
+    const fakeSession = {
+      opencodeSessionId: "ses_rewind_1",
+      profileKey: "test",
+      handle: {
+        client: {
+          isClosed: false,
+          supportsFork: true,
+          forkSession: async (params: unknown) => {
+            forkCalls.push(params);
+            return {
+              sessionId: "agy_forked_2",
+              modes: { currentModeId: "plan", availableModes: [{ id: "default", name: "Default" }] },
+            };
+          },
+          setMode: async (sid: string, mode: string) => {
+            setModeCalls.push({ sid, mode });
+          },
+          closeSession: async (sid: string) => {
+            closedSessions.push(sid);
+          },
+        },
+        listeners,
+        refCount: 1,
+      },
+      mcpServer: { endpointUrl: "http://127.0.0.1:41234/mcp" },
+      pendingTools: new PendingTools(),
+      agySessionId: "agy_orig_1",
+      currentModelId: "gemini-4-neon",
+      currentEffort: "high",
+      lastTurnMessageId: "step-3",
+      history: {
+        groups: [
+          { role: "user" as const, start: 0, end: 1, hash: "h1" },
+          { role: "assistant" as const, start: 1, end: 2, hash: "h2" },
+          { role: "user" as const, start: 2, end: 3, hash: "h3" },
+        ],
+        systemHash: "sys1",
+        expectingAssistantReply: true,
+        checkpoints: [{ groupCount: 2, messageId: "step-1" }],
+        pendingCheckpoint: { groupCount: 4, messageId: "step-3" },
+      },
+      bufferedUpdates: [],
+      bufferedToolCalls: [],
+    };
+    listeners.set("agy_orig_1", () => undefined);
+
+    const tryRewind = (manager as unknown as {
+      tryRewindLiveSession: (
+        session: typeof fakeSession,
+        forkMessageId: string,
+        checkpointGroupCount: number,
+      ) => Promise<boolean>;
+    }).tryRewindLiveSession.bind(manager);
+
+    const ok = await tryRewind(fakeSession, "step-1", 2);
+    expect(ok).toBe(true);
+    expect(forkCalls).toEqual([
+      {
+        sessionId: "agy_orig_1",
+        cwd: process.cwd(),
+        mcpServers: [{ type: "http", name: "opencode", url: "http://127.0.0.1:41234/mcp", headers: [] }],
+        forkMessageId: "step-1",
+      },
+    ]);
+    expect(setModeCalls).toEqual([{ sid: "agy_forked_2", mode: "default" }]);
+    expect(closedSessions).toEqual(["agy_orig_1"]);
+    expect(fakeSession.agySessionId).toBe("agy_forked_2");
+    expect(fakeSession.currentModelId).toBeUndefined();
+    expect(fakeSession.currentEffort).toBeUndefined();
+    expect(listeners.has("agy_orig_1")).toBe(false);
+    expect(listeners.has("agy_forked_2")).toBe(true);
+    expect(fakeSession.history.groups.length).toBe(2);
+    expect(fakeSession.history.checkpoints).toEqual([{ groupCount: 2, messageId: "step-1" }]);
+    expect(fakeSession.history.pendingCheckpoint).toBeUndefined();
+  });
+
+  test("SessionManager.applyModelOptions resets effort on model switch and never caches rejected efforts", async () => {
+    const config = resolvePluginConfig({});
+    const profile = config.profiles[0]!;
+    const manager = new SessionManager(config, profile, process.cwd());
+
+    const calls: Array<{ configId: string; value: string }> = [];
+    const fakeSession = {
+      agySessionId: "agy_1",
+      currentModelId: "gemini-4-neon",
+      currentEffort: "xhigh" as string | undefined,
+      handle: {
+        client: {
+          setConfigOption: async (_sid: string, configId: string, value: string) => {
+            calls.push({ configId, value });
+            if (configId === "thought_level" && value === "xhigh") {
+              throw new Error("Unsupported thinking level");
+            }
+          },
+        },
+      },
+    };
+
+    const apply = (manager as unknown as {
+      applyModelOptions: (session: typeof fakeSession, modelId: string, effort?: string) => Promise<void>;
+    }).applyModelOptions.bind(manager);
+
+    await apply(fakeSession, "gemini-4-carbon", "xhigh");
+    expect(fakeSession.currentModelId).toBe("gemini-4-carbon");
+    expect(fakeSession.currentEffort).toBeUndefined();
+
+    await apply(fakeSession, "gemini-4-carbon", "high");
+    expect(fakeSession.currentEffort).toBe("high");
+    expect(calls).toEqual([
+      { configId: "model", value: "gemini-4-carbon" },
+      { configId: "thought_level", value: "xhigh" },
+      { configId: "thought_level", value: "high" },
+    ]);
   });
 });

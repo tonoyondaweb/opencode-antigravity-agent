@@ -186,4 +186,20 @@ describe("convertPromptSliceToAcp", () => {
       { type: "text", text: "Turn 2" },
     ]);
   });
+
+  test("preserves a large latest message (e.g. compaction summary) up to 16k chars while capping older turns at 4k", () => {
+    const oldBig = "O".repeat(6_000);
+    const latestSummary = "S".repeat(10_000);
+    const prompt: LanguageModelV3Prompt = [
+      userMsg("older question"),
+      assistantMsg(oldBig),
+      assistantMsg(latestSummary),
+      userMsg("continue from summary"),
+    ];
+    const blocks = convertPromptSliceToAcp(prompt, 0, DEFAULT_MAX_SEED_CONTEXT_CHARS);
+    const ctxText = blocks[0]?.type === "text" ? blocks[0].text : "";
+    expect(ctxText).toContain("... [truncated 2000 chars]");
+    expect(ctxText).toContain(latestSummary);
+    expect(blocks[1]).toEqual({ type: "text", text: "continue from summary" });
+  });
 });

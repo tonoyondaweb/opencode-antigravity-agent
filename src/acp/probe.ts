@@ -4,7 +4,7 @@ import type { PluginConfig, ProfileConfig } from "../config.js";
 import { profileDataRoot } from "../config.js";
 import { ensureBridgeAgentFile } from "./agent-file.js";
 import { AgyAcpClient } from "./client.js";
-import type { AcpSessionUpdate } from "./types.js";
+import type { AcpSessionResult, AcpSessionUpdate } from "./types.js";
 
 export interface ProbedModel {
   readonly id: string;
@@ -25,6 +25,103 @@ export interface ProbeResult {
 
 const DEFAULT_CONTEXT_WINDOW = 1_048_576;
 const EMAIL_RE = /\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/;
+const ORCHESTRATOR_MODEL_RE = /orchestrator/i;
+const CANONICAL_EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+export function isOrchestratorModelId(modelId: string): boolean {
+  return ORCHESTRATOR_MODEL_RE.test(modelId);
+}
+
+function sortEfforts(efforts: Iterable<string>): string[] {
+  const unique = [...new Set(efforts)];
+  return unique.sort((a, b) => {
+    const ia = CANONICAL_EFFORT_ORDER.indexOf(a.toLowerCase() as (typeof CANONICAL_EFFORT_ORDER)[number]);
+    const ib = CANONICAL_EFFORT_ORDER.indexOf(b.toLowerCase() as (typeof CANONICAL_EFFORT_ORDER)[number]);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+}
+
+/**
+ * Parses probed Antigravity models and accurate per-model `thought_level` efforts from
+ * `session/new`. Uses `session.models.availableModels` when present so models with narrower
+ * effort sets (e.g. `gemini-4-carbon` or `claude-*-5-5` without `xhigh`, or models with
+ * no thinking variants) never inherit another model's `thought_level` list.
+ * Filters out Antigravity's built-in `orchestrator` meta-models unless explicitly opted in.
+ */
+export function parseProbedModels(
+  session: AcpSessionResult,
+  reportedContextWindow: number,
+  options?: { readonly includeOrchestratorModels?: boolean },
+): ProbedModel[] {
+  const includeOrchestrator = options?.includeOrchestratorModels === true;
+  const modelOption = session.configOptions?.find((o) => o.id === "model" || o.category === "model");
+  const thoughtOption = session.configOptions?.find(
+    (o) => o.id === "thought_level" || o.category === "thought_level",
+  );
+  const fallbackEfforts = (thoughtOption?.options ?? []).map((o) => o.value);
+  const availableModels = session.models?.availableModels ?? [];
+
+  const models: ProbedModel[] = [];
+  if (modelOption?.options && modelOption.options.length > 0) {
+    const baseIds = new Set(modelOption.options.map((o) => o.value));
+    for (const opt of modelOption.options) {
+      if (!includeOrchestrator && isOrchestratorModelId(opt.value)) {
+        continue;
+      }
+
+      let efforts: string[];
+      if (availableModels.length > 0) {
+        const prefix = `${opt.value}-`;
+        const matchedEfforts: string[] = [];
+        let sawExactModel = false;
+        for (const m of availableModels) {
+          if (m.modelId === opt.value) {
+            sawExactModel = true;
+            continue;
+          }
+          if (m.modelId.startsWith(prefix) && !baseIds.has(m.modelId)) {
+            const suffix = m.modelId.slice(prefix.length);
+            if (suffix.length > 0 && !suffix.includes("-")) {
+              matchedEfforts.push(suffix);
+            }
+          }
+        }
+        efforts =
+          matchedEfforts.length > 0
+            ? sortEfforts(matchedEfforts)
+            : sawExactModel
+              ? []
+              : fallbackEfforts;
+      } else {
+        efforts = fallbackEfforts;
+      }
+
+      models.push({
+        id: opt.value,
+        name: opt.name,
+        efforts,
+        contextWindow: reportedContextWindow,
+      });
+    }
+  } else if (availableModels.length > 0) {
+    for (const m of availableModels) {
+      if (!includeOrchestrator && isOrchestratorModelId(m.modelId)) {
+        continue;
+      }
+      models.push({
+        id: m.modelId,
+        name: m.name,
+        efforts: [],
+        contextWindow: reportedContextWindow,
+      });
+    }
+  }
+
+  return models;
+}
 
 /**
  * Reads the newest ACP log file written by `agy acp` in this profile's data directory
@@ -71,32 +168,9 @@ export async function probeProfile(config: PluginConfig, profile: ProfileConfig,
 
   try {
     const session = await client.newSession({ cwd, mcpServers: [] });
-    const modelOption = session.configOptions?.find((o) => o.id === "model" || o.category === "model");
-    const thoughtOption = session.configOptions?.find(
-      (o) => o.id === "thought_level" || o.category === "thought_level",
-    );
-    const efforts = (thoughtOption?.options ?? []).map((o) => o.value);
-
-    const models: ProbedModel[] = [];
-    if (modelOption?.options && modelOption.options.length > 0) {
-      for (const opt of modelOption.options) {
-        models.push({
-          id: opt.value,
-          name: opt.name,
-          efforts,
-          contextWindow: reportedContextWindow,
-        });
-      }
-    } else if (session.models?.availableModels) {
-      for (const m of session.models.availableModels) {
-        models.push({
-          id: m.modelId,
-          name: m.name,
-          efforts: [],
-          contextWindow: reportedContextWindow,
-        });
-      }
-    }
+    const models = parseProbedModels(session, reportedContextWindow, {
+      includeOrchestratorModels: config.includeOrchestratorModels,
+    });
 
     await client.closeSession(session.sessionId);
     const email = await readEmailFromAcpLogs(profile);

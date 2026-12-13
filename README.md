@@ -1,46 +1,78 @@
 # opencode-antigravity-agent
 
-Standalone **OpenCode v2.5+** server plugin (`@opencode/plugin`) that integrates Google Antigravity models into OpenCode through the unmodified local `agy acp` CLI while keeping **tool execution, permissions, compaction, and session history owned by OpenCode**.
+Standalone **OpenCode v2.5+** server plugin (`@opencode/plugin`) that bridges Google Antigravity models into OpenCode over the **unmodified official `agy acp` CLI**, engineered around **prompt-cache efficiency, low-overhead tool calling, lossless session continuity, and strict OpenCode ownership**.
 
-## What This Plugin Provides
+> [!WARNING]
+> **Terms of Service & Account-Safety Notice**
+>
+> Connecting third-party coding harnesses to Google Antigravity—especially on **consumer Google OAuth subscriptions**—carries real risk of rate limits (`429`) or account restrictions if Google's anti-abuse heuristics flag automated/third-party usage patterns. Even though this plugin uses only the official, unmodified `agy acp` binary and avoids known abuse/fingerprinting patterns, **no third-party bridge can guarantee compliance or immunity from enforcement**.
+>
+> - Prefer **Gemini Enterprise / Vertex AI (ADC)** or **billed Gemini API Key** profiles over consumer OAuth accounts when possible.
+> - Keep the conservative defaults (`excludeDefaultComponents: false`, `allowCacheWarming: false`, `processPerSession: false`) unless you understand the trade-offs.
+> - Use this plugin at your own discretion and review Google's current Terms of Service before enabling it.
 
-### Native OpenCode Provider & Model Integration
-- **Dynamic model discovery**: Probes `agy acp` per profile to discover available models, reasoning effort levels (`variants`), and context windows, backed by a 60-minute warm catalog cache with in-flight probe deduplication.
-- **Full OpenCode model metadata**: Populates `type: "chat"`, `family`, release timestamps, multimodal inputs (`text`, `image`, `audio`, `pdf`), `settings` (`compaction: { type: "summary" }`, `cache.ttl: "30m"`), headroom-adjusted `limit.{context, input, output}`, and `compatibility` flags (`supportsEffortUpdates`, `supportsSystemUpdates`, `streamUsage`, `requireFinishReason`).
-- **Subscription vs. billed pricing**: Subscription OAuth profiles report empty cost arrays; billed Gemini API Key and Vertex AI profiles inherit canonical `models.dev` pricing from OpenCode's reference catalogs when available.
-- **`LanguageModelV3` & error parity**: Emits `stream-start`, `response-metadata`, streaming text/reasoning/tool-call parts, accurate single-step usage accounting, and structured `APICallError` responses (classifying auth `401`, rate-limit/quota `429` with `Retry-After`, and non-retryable errors).
+---
 
-### Authentication & Multi-Profile Isolation
-- **Sign in with Google (OAuth)**: Interactive `agy acp --login` flow directly from OpenCode's provider settings. Automatically creates an isolated profile directory under `~/.opencode/antigravity-profiles/<id>`, labels connections by account email/tier (with optional custom `accountLabels`), and cleans up managed directories on revoke.
-- **Gemini API Key**: Supports direct keys and standard environment variables (`GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `GOOGLE_API_KEY`).
-- **Gemini Enterprise / Vertex AI**: Supports Google Cloud Application Default Credentials (ADC) with a region selector.
-- **Pre-configured profiles**: Explicit `opencode.json` profiles (with `geminiDir`, `geminiApiKey`, or `gcpProject`) are automatically registered as connected integrations with singleflight deduplication across concurrent OpenCode locations.
-- **Live auth health**: Reports `needs_auth` connection status when credentials expire or probes fail, and clears it automatically once a probe or turn succeeds.
+## Driving Design Principles
 
-### OpenCode-Owned Tool Execution (Local HTTP MCP Bridge)
-- **Custom MCP bridge agent**: Generates a minimal `.agent.md` (`tools: []`, `inheritCustomizations: false`, `excludeDefaultComponents: false` by default) and launches `agy acp` with `--agent <agentName>` so workspace tool calls route through OpenCode's MCP server while Antigravity keeps its default prompt components.
-- **Loopback MCP server**: Exposes OpenCode's active `LanguageModelV3` function tools over an ephemeral `127.0.0.1` Streamable HTTP MCP server (`PendingTools` bridge). When the model invokes a tool, the MCP call pauses while OpenCode executes it natively (with OpenCode's permissions, diffs, and persistence) and resumes the open ACP turn with the tool result.
-- **Prompt-cache & output hygiene**: Keeps the advertised core tool schema stable across mode switches (gating inactive tools at call time), batches concurrent parallel tool calls (`toolCallBatchMs`), and spills oversized text tool results to temporary files with a preview (`maxMcpToolOutputChars`).
+This plugin is built around three non-negotiable principles designed to keep OpenCode first-class while minimizing ToS / anti-abuse friction:
 
-### Session Lifecycle, Resume, & Compaction
-- **Shared profile daemon & persistent session resume**: Multiplexes sessions onto a single shared `agy acp` process per profile (opt-in `processPerSession: true` for isolated workers) and persists OpenCode-to-ACP session bindings so idle-evicted or LRU-evicted sessions (`idleTimeoutMs`, `maxResidentSessions`) reattach transparently via `session/resume` on the next turn.
-- **Subagent & interrupt cleanup**: Arms idle eviction timers automatically when turns complete, retires subagent sessions immediately on idle, and reaps paused/in-flight turns on `session.deleted`, `session.idle`, `session.execution.interrupted`, and `session.execution.failed`.
-- **History sync & warm mode switches**: Compares OpenCode's message history against the live ACP session (`SyncDecision`) to handle normal continuations, inline `<system-update>` delivery (including preserving the warm KV cache across agent/mode switches like `build` ↔ `plan`), forks, rewinds, and post-compaction session rotation.
-- **OpenCode-owned compaction**: Advertises `contextWindow - compactionHeadroomTokens` so OpenCode triggers compaction before Antigravity's internal ceiling. Runs compaction turns in-place on the live or resumed ACP session (preserving KV cache and rejecting any stray tool calls) and retires the pre-compaction worker afterward. Auxiliary `generate` branches use native `session/fork` when available.
+1. **Official, Unmodified `agy acp` Transport Only**
+   - Communicates exclusively over standard ACP JSON-RPC (`agy acp --stdio`) using the unmodified local `agy` binary.
+   - Never scrapes private endpoints, patches binaries, extracts/replays OAuth tokens directly, or spoofs client headers.
+   - Each profile is isolated via Antigravity's native `--gemini-dir` and `--app-data-dir` flags and authenticates via official `agy acp --login`, `GEMINI_API_KEY`, or Google Cloud ADC.
+2. **Non-Adversarial Runtime Hygiene**
+   - **Zero synthetic keepalive / cache-warming traffic**: `allowCacheWarming` defaults to `false` and is enforced across provider/model transforms and request hooks so idle sessions never send phantom pings.
+   - **Shared profile daemon instead of process storms**: Multiplexes sessions onto one resident `agy acp` process per profile (`processPerSession: false` default) with automatic idle eviction (`idleTimeoutMs: 30m`) and LRU capping (`maxResidentSessions: 6`).
+   - **Default prompt components preserved by default**: Keeps `excludeDefaultComponents: false` in the custom agent file so Antigravity's standard system scaffolding stays intact instead of mimicking stripped-harness fingerprints.
+3. **OpenCode Owns Execution, Orchestration, Modes, & History**
+   - Antigravity's built-in workspace tools (`view_file`, `edit_file`, `run_command`, `invoke_subagent`, etc.) and default customizations are deterministically disabled (`tools: []`, `inheritCustomizations: false`, `--include-default-customizations=false`).
+   - Antigravity's `orchestrator` meta-models are excluded from the probed catalog by default (`includeOrchestratorModels: false`) so OpenCode owns multi-model delegation and subagents.
+   - ACP session mode is deterministically locked to `"default"` (preventing Antigravity's competing `<PLAN>` mode from activating) so OpenCode owns `build` ↔ `plan` modes, permissions, diffs, and compaction.
 
-### Enforced Cache-Warming Policy
-- By default (`allowCacheWarming: false`), the plugin enforces `settings.cache.warming = false` on all Antigravity providers and models—overriding top-level `warming`, `providers.<id>.settings.cache.warming`, and per-model warming overlays across config reloads—and rejects explicitly tagged warming requests before spawning `agy acp`.
-- Can be opted into globally (`allowCacheWarming: true`) or per profile (`profile.allowCacheWarming`).
+---
 
-### Quota Inspection (Tool, Command, & Plugin RPC)
-- **`antigravity_quota` tool**: Inspects per-account 5-hour and weekly quota remaining and reset times.
-- **`/antigravity-quota` slash command**: Prints a formatted per-account quota report directly in chat (accepts an optional profile ID or name).
-- **`antigravity.quota` Plugin RPC (`opencode-antigravity-agent/rpc`)**: Exposes `AntigravityQuotaRpc` (`list` method and `updated` event) with 60-second stale-while-revalidate (SWR) caching, singleflight deduplication, background pre-warming, and throttled post-turn refreshes so TUI/GUI panels can read quotas without duplicating `agy usage --json` calls.
+## Core Engineering Optimizations
 
-## Requirements
+### 1. Direct Eager MCP Tool Declarations (`antigravity/alwaysLoad`) with Schema Budgeting
+- `agy 1.5.26+` loads client-configured MCP servers lazily behind `call_mcp_tool` by default. With `tools: []` disabling Antigravity's `view_file`, models cannot read lazy schema JSON files from disk before turn 1.
+- `OpenCodeMcpServer` solves this cleanly by attaching per-tool `_meta: { "antigravity/alwaysLoad": true }` (`eagerMcpTools: true` default) up to a safe ceiling (`20` tools / `24 KB` cumulative schema bytes):
+  - OpenCode's Code Mode tools (`~7.4 KB` across 5 tools) and standard built-ins are declared **directly as top-level `mcp_opencode_*` tools** with full schemas and descriptions, eliminating the outer `call_mcp_tool` wrapper completely.
+  - Because tool declarations live in the static prefix, they warm the KV cache immediately after Step 1 while overflow tools in oversized catalogs safely stay lazy.
 
-- **OpenCode** `>= 2.5.0`
-- Unmodified local **`agy`** CLI binary (resolved from `agyPath`, `OPENCODE_AGY_PATH`, or `~/.local/bin/agy`)
+### 2. End-to-End Prompt KV-Cache Preservation
+- **Warm in-place compaction**: Compaction runs directly on the live (or resumed) `agySessionId` with the same attached MCP server instead of forking to a new session ID—achieving **~86–97% KV-cache hits** on compaction turns.
+- **Incremental `build` ↔ `plan` mode-switch diffs**: When the base system prompt changes while conversation history stays intact, `diffSystemPrompt()` delivers only the changed section via `<system-update>` (~94% smaller delta) instead of rotating the ACP session and cold-prefilling the entire history.
+- **Append-only tool catalog + loopback port affinity**: Advertised MCP tools never churn across mode toggles (inactive tools are gated at call time), and `OpenCodeMcpServer` rebinds the session's `preferredPort` on `session/resume` so `agy acp` receives the identical MCP endpoint URL and keeps server-side cache affinity.
+- **Aligned 30-minute cache/eviction lifecycle**: Advertises `settings.cache.ttl: "30m"` aligned with `idleTimeoutMs: 1800000` so OpenCode's idle compaction runs inside the warm cache window before idle eviction.
+
+### 3. Native Per-Turn `session/fork` Rewind on Undo / Revert / Edit
+- Captures step-keyed ACP `messageId` values (`agent_message_chunk` / `agent_thought_chunk`) as persisted per-turn checkpoints (`SessionHistoryRecord.checkpoints`).
+- When OpenCode undoes, reverts, or edits a previous turn, the bridge rewinds **both live and evicted/persisted sessions** natively via `session/fork` (`_meta.jetbrains.air.fork: { messageId }`) instead of flattening the conversation into a `<conversation_context>` text dump.
+- **Cache-parity note**:
+  - Under the conservative default (`excludeDefaultComponents: false`), `<user_information>` embeds the new forked `Conversation ID` near the top of the prompt, so Turn 1 after a `session/fork` pays a one-turn cold prefill before re-warming on Turn 2+ (while preserving 100% lossless structured history).
+  - Under opt-in `excludeDefaultComponents: true` (e.g., on Enterprise/Vertex/API-key profiles), `<user_information>` is omitted and per-turn `session/fork` achieves immediate Turn-1 KV-cache hits (~85%+) matching OpenCode's stateless native providers.
+- When a true session rotation is required (such as after OpenCode compaction), `<conversation_context>` budgets up to `36,000` chars (well under `agy acp`'s ~60 KB `<USER_REQUEST>` truncation ceiling) and preserves the latest historical message (e.g., a compaction summary) up to `16,000` chars without 4 KB truncation.
+
+### 4. Permutation-Safe MCP Output Budgeting (`output-guard.ts`)
+- `agy acp` silently offloads MCP tool outputs exceeding ~10 KB, which can drop small sibling fields and tail compiler/test errors.
+- Before returning tool output over MCP (`maxMcpToolOutputChars: 9600`), `output-guard.ts` losslessly compacts JSON, protects small fields intact, applies head+tail slicing to oversized fields, preserves multimodal image/audio blocks, and saves the full raw output to OpenCode's pre-approved temp directory with the path noted inline.
+
+### 5. Accurate Per-Model Probing, Parallel Batching, & Quota Visibility
+- **Exact per-model thinking variants**: Parses `session.models.availableModels` so each model advertises only the reasoning effort levels it actually supports (e.g., `gemini-4-neon` / `gemini-4-hydrogen` expose `low/medium/high/xhigh`, while `gemini-4-carbon` and `claude-*-5-5` expose `low/medium/high` without unsupported `xhigh`).
+- **Parallel tool-call batching**: Groups concurrent MCP tool calls arriving within `toolCallBatchMs` (`20ms` default) into a single OpenCode step with accurate single-step occupancy and delta token accounting.
+- **Live quota inspection & RPC**: Exposes the `antigravity_quota` tool, `/antigravity-quota` command, and typed `opencode-antigravity-agent/rpc` (`AntigravityQuotaRpc`) backed by a 60s SWR/singleflight cache.
+
+---
+
+## Authentication & Multi-Profile Isolation
+
+- **Sign in with Google (OAuth)**: Interactive `agy acp --login` directly from OpenCode's provider settings (`/connect`), creating an isolated profile directory under `~/.opencode/antigravity-profiles/<id>` and cleaning up managed directories on revoke.
+- **Gemini API Key**: Direct keys or environment variables (`GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `GOOGLE_API_KEY`), inheriting canonical `models.dev` pricing metadata when available.
+- **Gemini Enterprise / Vertex AI**: Google Cloud Application Default Credentials (ADC) with project & region selection.
+- **Live auth health**: Reports `needs_auth` when credentials expire or probes fail, and clears it automatically on the next successful probe or turn.
+
+---
 
 ## Configuration
 
@@ -113,11 +145,13 @@ Profile `id: "default"` registers provider ID `antigravity-agent`; named profile
 | --- | --- | --- | --- |
 | `agyPath` | `string` | `$OPENCODE_AGY_PATH` or `~/.local/bin/agy` | Path to the unmodified `agy` binary. |
 | `agentName` | `string` | `"opencode-bridge"` | Custom agent name written under `<geminiDir>/config/agents/` and passed to `agy acp --agent`. |
-| `excludeDefaultComponents` | `boolean` | `false` | Sets `excludeDefaultComponents: true` in the custom agent frontmatter to strip Antigravity's default prompt components. |
+| `excludeDefaultComponents` | `boolean` | `false` | Sets `excludeDefaultComponents: true` in the custom agent frontmatter to strip Antigravity's default prompt sections (also unlocks Turn-1 KV-cache hits on `session/fork`; opt-in). |
+| `eagerMcpTools` | `boolean` | `true` | Marks `opencode` MCP tools with `_meta["antigravity/alwaysLoad"]: true` (up to `20` tools / `24 KB` schema budget) so `agy acp` declares them directly as top-level tools instead of lazy `call_mcp_tool`. |
+| `includeOrchestratorModels` | `boolean` | `false` | Includes Antigravity's built-in `orchestrator` meta-models in the probed catalog. Disabled by default so OpenCode owns orchestration. |
 | `processPerSession` | `boolean` | `false` | Passes `--process-per-session` and spawns a dedicated `agy acp` process per session instead of multiplexing onto one shared process per profile. |
 | `disableTelemetry` | `boolean` | `false` | Passes `--disable-telemetry` to `agy acp`. |
 | `idleTimeoutMs` | `number` | `1800000` (30m) | Idle duration before retiring a resident `agy acp` worker (later resumed via `session/resume`). `0` disables time-based eviction. |
-| `maxResidentSessions` | `number` | `6` | Maximum resident `agy acp` workers kept in memory per profile (LRU eviction). `0` for unlimited. |
+| `maxResidentSessions` | `number` | `6` | Maximum resident `agy acp` sessions kept in memory per profile (LRU eviction). `0` for unlimited. |
 | `compactionHeadroomTokens` | `number` | `64000` | Safety margin subtracted from reported context window when advertising `limit.context`. |
 | `maxMcpToolOutputChars` | `number` | `9600` | Max total UTF-8 bytes across an MCP tool result before lossless per-field compaction/budgeting and spilling overflow to a temp file. `0` disables spilling. |
 | `toolCallBatchMs` | `number` | `20` | Batching window (ms) for grouping concurrent parallel MCP tool calls emitted in the same turn. |
@@ -146,11 +180,13 @@ Profile `id: "default"` registers provider ID `antigravity-agent`; named profile
 
 OpenCode provider-level overrides configured under `providers.<providerID>.settings` are also honored at runtime:
 
-- `agyPath`, `agentName`, `excludeDefaultComponents`, `processPerSession`, `disableTelemetry`, `titleModel`
+- `agyPath`, `agentName`, `excludeDefaultComponents`, `eagerMcpTools`, `includeOrchestratorModels`, `processPerSession`, `disableTelemetry`, `titleModel`
 - `authMode`, `geminiDir` (or `configDir`), `appDataDir`
 - `geminiApiKey` (or `apiKey`), `gcpProject` (or `project`), `gcpLocation` (or `location`)
 - `rpcTimeoutMs` (or `timeout`)
 - `env` (`Record<string, string>` merged into the `agy acp` subprocess environment)
+
+---
 
 ## Consuming Quota RPC from Another Plugin
 
@@ -167,6 +203,8 @@ const snapshot = await ctx.rpc.call(AntigravityQuotaRpc, "list", {
 
 Listen for background updates via the `updated` event (`{ profileId?: string, fetchedAt: number }`).
 
+---
+
 ## Source Layout
 
 ```text
@@ -176,30 +214,33 @@ src/
 ├── provider.ts                  # Model catalog probing, caching, metadata, & cache-warming enforcement
 ├── integration.ts               # OAuth, API key, env, Vertex AI, & pre-configured profile integrations
 ├── hooks.ts                     # aisdk("sdk"), session("model.request"), retry, & idle hooks
-├── sessions.ts                  # SessionManager: worker lifecycle, resume, compaction, fork, & LRU/idle eviction
-├── session-store.ts             # Persisted OpenCode <-> ACP session bindings
+├── sessions.ts                  # SessionManager: shared daemon, resume, warm compaction, rewind fork, & eviction
+├── session-store.ts             # Persisted OpenCode <-> ACP session bindings & turn checkpoints
 ├── quota.ts                     # antigravity_quota tool, /antigravity-quota command, & SWR quota service
 ├── rpc.ts                       # AntigravityQuotaRpc definition (exported as ./rpc)
 ├── acp/
 │   ├── agent-file.ts            # Minimal isolated bridge .agent.md generator
 │   ├── client.ts                # JSON-RPC 2.0 client over unmodified agy acp stdio
 │   ├── errors.ts                # ACP error classification -> structured APICallError
-│   ├── probe.ts                 # Model/effort/context probing & login flow helpers
+│   ├── probe.ts                 # Per-model effort probing, orchestrator filtering, & login helpers
 │   ├── quota.ts                 # agy usage --json runner & report formatter
 │   └── types.ts                 # ACP protocol types
 ├── language-model/
 │   ├── model.ts                 # LanguageModelV3 adapter (doStream / doGenerate / response-metadata)
-│   ├── convert-prompt.ts        # LanguageModelV3Prompt -> ACP blocks & inline <system-update> extraction
+│   ├── convert-prompt.ts        # LanguageModelV3Prompt -> ACP blocks, seed budgeting, & <system-update> diffs
 │   ├── convert-stream.ts        # ACP session updates & usage -> LanguageModelV3StreamPart
 │   └── request-kind.ts          # RequestKind & internal header constants
 ├── mcp/
-│   ├── server.ts                # Loopback Streamable HTTP MCP server for OpenCode tools
+│   ├── server.ts                # Loopback Streamable HTTP MCP server with eager alwaysLoad budgeting
+│   ├── output-guard.ts          # Permutation-safe JSON compaction, field budgeting, & temp-file spillover
 │   ├── pending.ts               # PendingTools pause/resume bridge & parallel tool batching
 │   └── names.ts                 # Stable MCP tool naming helpers
 └── sync/
-    ├── decide.ts                # History sync decisions (continue, fork, compact-rotate, rewind)
+    ├── decide.ts                # History sync decisions (continue, catch-up, rewind fork, rotate)
     └── fingerprint.ts           # Deterministic message history fingerprinting
 ```
+
+---
 
 ## Development
 

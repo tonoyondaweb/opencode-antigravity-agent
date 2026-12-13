@@ -5,10 +5,19 @@ import { findOriginalTool, toMcpToolName } from "./names.js";
 import { DEFAULT_MAX_OUTPUT_CHARS, guardToolResultSize } from "./output-guard.js";
 import type { PendingTools } from "./pending.js";
 
+/**
+ * Safe default ceiling for eagerly loaded MCP tools (`_meta["antigravity/alwaysLoad"]: true`).
+ * Covers all OpenCode Code Mode tools (~7.4 KB across 5 tools) and standard built-in toolsets
+ * while preventing oversized third-party MCP catalogs from tripping Antigravity's customization budget.
+ */
+export const DEFAULT_MAX_EAGER_TOOLS = 20;
+export const DEFAULT_MAX_EAGER_SCHEMA_BYTES = 24_000;
+
 interface McpToolDef {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: unknown;
+  readonly _meta?: Readonly<Record<string, unknown>>;
 }
 
 export interface OpenCodeMcpServerOptions {
@@ -24,6 +33,16 @@ export interface OpenCodeMcpServerOptions {
    * Falls back cleanly to an ephemeral port (`0`) if the preferred port is unavailable.
    */
   readonly preferredPort?: number;
+  /**
+   * Whether to attach `_meta: { "antigravity/alwaysLoad": true }` on tools within the eager budget
+   * so `agy acp` exposes them directly with full schemas instead of behind lazy `call_mcp_tool`.
+   * Defaults to `true`.
+   */
+  readonly eagerTools?: boolean;
+  /** Maximum number of tools marked `antigravity/alwaysLoad`. Defaults to `20`. */
+  readonly maxEagerTools?: number;
+  /** Maximum cumulative JSON schema UTF-8 bytes marked `antigravity/alwaysLoad`. Defaults to `24_000`. */
+  readonly maxEagerSchemaBytes?: number;
 }
 
 /**
@@ -40,8 +59,13 @@ export interface OpenCodeMcpServerOptions {
 export class OpenCodeMcpServer {
   private readonly server: http.Server;
   private readonly advertisedTools = new Map<string, McpToolDef>();
+  private readonly eagerToolNames = new Set<string>();
   private readonly sseClients = new Set<http.ServerResponse>();
   private readonly maxOutputChars: number;
+  private readonly eagerTools: boolean;
+  private readonly maxEagerTools: number;
+  private readonly maxEagerSchemaBytes: number;
+  private eagerSchemaBytes = 0;
   private activeTools: readonly LanguageModelV3FunctionTool[] = [];
   private boundPort = 0;
   private url = "";
@@ -51,6 +75,15 @@ export class OpenCodeMcpServer {
     options?: OpenCodeMcpServerOptions,
   ) {
     this.maxOutputChars = options?.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
+    this.eagerTools = options?.eagerTools !== false;
+    this.maxEagerTools =
+      typeof options?.maxEagerTools === "number" && options.maxEagerTools >= 0
+        ? Math.floor(options.maxEagerTools)
+        : DEFAULT_MAX_EAGER_TOOLS;
+    this.maxEagerSchemaBytes =
+      typeof options?.maxEagerSchemaBytes === "number" && options.maxEagerSchemaBytes >= 0
+        ? Math.floor(options.maxEagerSchemaBytes)
+        : DEFAULT_MAX_EAGER_SCHEMA_BYTES;
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
@@ -124,13 +157,34 @@ export class OpenCodeMcpServer {
     let addedNew = false;
     for (const tool of tools) {
       const mcpName = toMcpToolName(tool.name);
-      if (!this.advertisedTools.has(mcpName)) {
+      const isNew = !this.advertisedTools.has(mcpName);
+      if (isNew) {
         addedNew = true;
       }
+      const description = tool.description ?? `OpenCode tool: ${tool.name}`;
+      const inputSchema = tool.inputSchema ?? { type: "object", properties: {} };
+
+      let isEager = this.eagerToolNames.has(mcpName);
+      if (!isEager && this.eagerTools && isNew) {
+        const schemaBytes = Buffer.byteLength(
+          JSON.stringify({ name: mcpName, description, inputSchema }),
+          "utf8",
+        );
+        if (
+          this.eagerToolNames.size < this.maxEagerTools &&
+          this.eagerSchemaBytes + schemaBytes <= this.maxEagerSchemaBytes
+        ) {
+          this.eagerToolNames.add(mcpName);
+          this.eagerSchemaBytes += schemaBytes;
+          isEager = true;
+        }
+      }
+
       this.advertisedTools.set(mcpName, {
         name: mcpName,
-        description: tool.description ?? `OpenCode tool: ${tool.name}`,
-        inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+        description,
+        inputSchema,
+        ...(isEager ? { _meta: { "antigravity/alwaysLoad": true } } : {}),
       });
     }
     if (addedNew) {

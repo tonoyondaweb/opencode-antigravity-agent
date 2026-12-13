@@ -142,10 +142,12 @@ export interface AcpPromptResult {
 export type AcpSessionUpdate =
   | {
       readonly sessionUpdate: "agent_message_chunk";
+      readonly messageId?: string;
       readonly content?: { readonly type?: string; readonly text?: string };
     }
   | {
       readonly sessionUpdate: "agent_thought_chunk";
+      readonly messageId?: string;
       readonly content?: { readonly type?: string; readonly text?: string };
     }
   | {

@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { decideSync } from "../src/sync/decide.js";
+import {
+  buildSessionHistoryRecord,
+  decideSync,
+  truncateHistoryToCheckpoint,
+} from "../src/sync/decide.js";
 import { fingerprintPrompt, fingerprintSystemPrompt } from "../src/sync/fingerprint.js";
 
 function userMsg(text: string): LanguageModelV3Prompt[number] {
@@ -171,5 +175,58 @@ describe("SyncDecision", () => {
 
     expect(fingerprintSystemPrompt(turn2)).toBe(record.systemHash);
     expect(decideSync(turn2, record)).toEqual({ kind: "continue", start: 5 });
+  });
+
+  test("tracks per-turn messageId checkpoints and returns rewind on undo/edit (including mode switches)", () => {
+    const sysBuild = { role: "system" as const, content: "Mode: build" };
+    const sysPlan = { role: "system" as const, content: "Mode: plan" };
+
+    const turn1: LanguageModelV3Prompt = [sysBuild, userMsg("turn 1")];
+    const rec1 = buildSessionHistoryRecord(turn1, undefined, {
+      expectingAssistantReply: true,
+      lastTurnMessageId: "step-1",
+    });
+    expect(rec1.pendingCheckpoint).toEqual({ groupCount: 2, messageId: "step-1" });
+    expect(rec1.checkpoints).toBeUndefined();
+
+    const turn2: LanguageModelV3Prompt = [sysBuild, userMsg("turn 1"), assistantMsg("reply 1"), userMsg("turn 2")];
+    expect(decideSync(turn2, rec1)).toEqual({ kind: "continue", start: 3 });
+    const rec2 = buildSessionHistoryRecord(turn2, rec1, {
+      expectingAssistantReply: true,
+      lastTurnMessageId: "step-3",
+    });
+    expect(rec2.checkpoints).toEqual([{ groupCount: 2, messageId: "step-1" }]);
+    expect(rec2.pendingCheckpoint).toEqual({ groupCount: 4, messageId: "step-3" });
+
+    const editedTurn2: LanguageModelV3Prompt = [
+      sysPlan,
+      userMsg("turn 1"),
+      assistantMsg("reply 1"),
+      userMsg("turn 2 edited"),
+    ];
+    expect(decideSync(editedTurn2, rec2)).toEqual({
+      kind: "rewind",
+      start: 3,
+      forkMessageId: "step-1",
+      checkpointGroupCount: 2,
+      systemChanged: true,
+    });
+
+    const rewoundRec = truncateHistoryToCheckpoint(rec2, 2);
+    expect(decideSync(editedTurn2, rewoundRec)).toEqual({
+      kind: "continue",
+      start: 3,
+      systemChanged: true,
+    });
+
+    const recAfterRewind = buildSessionHistoryRecord(editedTurn2, rewoundRec, {
+      expectingAssistantReply: true,
+      lastTurnMessageId: "step-3-forked",
+    });
+    expect(recAfterRewind.checkpoints).toEqual([{ groupCount: 2, messageId: "step-1" }]);
+    expect(recAfterRewind.pendingCheckpoint).toEqual({ groupCount: 4, messageId: "step-3-forked" });
+
+    const compacted: LanguageModelV3Prompt = [sysBuild, userMsg("Compacted summary")];
+    expect(decideSync(compacted, rec2)).toEqual({ kind: "fresh", start: 0 });
   });
 });

@@ -63,6 +63,18 @@ export interface PluginConfig {
    */
   readonly excludeDefaultComponents: boolean;
   /**
+   * Whether to mark `opencode` MCP tools as eager (`_meta["antigravity/alwaysLoad"]: true`)
+   * up to a safe schema byte budget so `agy acp` declares them directly as top-level tools
+   * with full parameter schemas instead of wrapping them behind lazy `call_mcp_tool`.
+   * Defaults to `true`.
+   */
+  readonly eagerMcpTools: boolean;
+  /**
+   * Whether to include Antigravity's built-in `orchestrator` meta-models in the probed catalog.
+   * Defaults to `false` so OpenCode owns multi-model orchestration cleanly.
+   */
+  readonly includeOrchestratorModels: boolean;
+  /**
    * Whether to pass `--process-per-session` and spawn an isolated `agy acp` subprocess per session.
    * Defaults to `false` (multiplexes sessions on a single shared `agy acp` process per profile).
    */
@@ -141,6 +153,8 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
       : DEFAULT_AGENT_NAME;
 
   const excludeDefaultComponents = raw?.excludeDefaultComponents === true;
+  const eagerMcpTools = raw?.eagerMcpTools !== false;
+  const includeOrchestratorModels = raw?.includeOrchestratorModels === true;
   const processPerSession = raw?.processPerSession === true;
   const disableTelemetry = raw?.disableTelemetry === true;
   const idleTimeoutMs =
@@ -212,6 +226,8 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
     agyPath,
     agentName,
     excludeDefaultComponents,
+    eagerMcpTools,
+    includeOrchestratorModels,
     processPerSession,
     disableTelemetry,
     idleTimeoutMs,
@@ -308,6 +324,8 @@ export interface ProviderRuntimeOverrides {
   readonly agyPath?: string;
   readonly agentName?: string;
   readonly excludeDefaultComponents?: boolean;
+  readonly eagerMcpTools?: boolean;
+  readonly includeOrchestratorModels?: boolean;
   readonly processPerSession?: boolean;
   readonly disableTelemetry?: boolean;
   readonly authMode?: AuthMode;
@@ -343,6 +361,10 @@ export function extractProviderRuntimeOverrides(
   const agentName = asNonEmptyString(merged.agentName);
   const excludeDefaultComponents =
     typeof merged.excludeDefaultComponents === "boolean" ? merged.excludeDefaultComponents : undefined;
+  const eagerMcpTools =
+    typeof merged.eagerMcpTools === "boolean" ? merged.eagerMcpTools : undefined;
+  const includeOrchestratorModels =
+    typeof merged.includeOrchestratorModels === "boolean" ? merged.includeOrchestratorModels : undefined;
   const processPerSession =
     typeof merged.processPerSession === "boolean" ? merged.processPerSession : undefined;
   const disableTelemetry = typeof merged.disableTelemetry === "boolean" ? merged.disableTelemetry : undefined;
@@ -379,6 +401,8 @@ export function extractProviderRuntimeOverrides(
     ...(agyPathRaw ? { agyPath: expandHome(agyPathRaw) } : {}),
     ...(agentName ? { agentName } : {}),
     ...(excludeDefaultComponents !== undefined ? { excludeDefaultComponents } : {}),
+    ...(eagerMcpTools !== undefined ? { eagerMcpTools } : {}),
+    ...(includeOrchestratorModels !== undefined ? { includeOrchestratorModels } : {}),
     ...(processPerSession !== undefined ? { processPerSession } : {}),
     ...(disableTelemetry !== undefined ? { disableTelemetry } : {}),
     ...(authMode ? { authMode } : {}),
@@ -415,6 +439,10 @@ export function applyRuntimeOverrides(
     ...(overrides.agentName ? { agentName: overrides.agentName } : {}),
     ...(overrides.excludeDefaultComponents !== undefined
       ? { excludeDefaultComponents: overrides.excludeDefaultComponents }
+      : {}),
+    ...(overrides.eagerMcpTools !== undefined ? { eagerMcpTools: overrides.eagerMcpTools } : {}),
+    ...(overrides.includeOrchestratorModels !== undefined
+      ? { includeOrchestratorModels: overrides.includeOrchestratorModels }
       : {}),
     ...(overrides.processPerSession !== undefined ? { processPerSession: overrides.processPerSession } : {}),
     ...(overrides.disableTelemetry !== undefined ? { disableTelemetry: overrides.disableTelemetry } : {}),

@@ -268,8 +268,9 @@ export function extractTrailingToolResults(prompt: LanguageModelV3Prompt): Extra
  * Keeping the seed compact and recency-biased guarantees the newest turns and
  * current user request are never truncated.
  */
-export const DEFAULT_MAX_SEED_CONTEXT_CHARS = 24_000;
+export const DEFAULT_MAX_SEED_CONTEXT_CHARS = 36_000;
 const MAX_SEED_MESSAGE_CHARS = 4_000;
+const MAX_LATEST_SEED_MESSAGE_CHARS = 16_000;
 const MAX_SEED_TOOL_INPUT_CHARS = 800;
 const MAX_SEED_TOOL_RESULT_CHARS = 1_500;
 const MAX_LATEST_TOOL_RESULT_CHARS = 6_000;
@@ -283,18 +284,19 @@ function truncateForSeed(text: string, maxChars: number): string {
 function serializeMessageForSeed(
   msg: LanguageModelV3Message,
   toolResultLimit = MAX_SEED_TOOL_RESULT_CHARS,
+  messageCharLimit = MAX_SEED_MESSAGE_CHARS,
 ): string {
   if (isSystemUpdateMessage(msg)) return "";
   if (msg.role === "user") {
     const text = msg.content
       .map((p) => (p.type === "text" ? p.text : `[file:${p.mediaType}]`))
       .join("\n");
-    return `User:\n${truncateForSeed(text, MAX_SEED_MESSAGE_CHARS)}`;
+    return `User:\n${truncateForSeed(text, messageCharLimit)}`;
   }
   if (msg.role === "assistant") {
     const text = msg.content
       .map((p) => {
-        if (p.type === "text") return truncateForSeed(p.text, MAX_SEED_MESSAGE_CHARS);
+        if (p.type === "text") return truncateForSeed(p.text, messageCharLimit);
         if (p.type === "tool-call") {
           const inputStr = truncateForSeed(JSON.stringify(p.input), MAX_SEED_TOOL_INPUT_CHARS);
           return `[Called tool ${p.toolName}(${inputStr})]`;
@@ -323,7 +325,16 @@ function buildBoundedTranscript(
   maxChars: number,
 ): string {
   const separator = "\n\n---\n\n";
-  const serialized = messages.map((m) => serializeMessageForSeed(m)).filter(Boolean);
+  const lastIdx = messages.length - 1;
+  const serialized = messages
+    .map((m, idx) =>
+      serializeMessageForSeed(
+        m,
+        MAX_SEED_TOOL_RESULT_CHARS,
+        idx === lastIdx ? MAX_LATEST_SEED_MESSAGE_CHARS : MAX_SEED_MESSAGE_CHARS,
+      ),
+    )
+    .filter(Boolean);
   if (serialized.length === 0) return "";
 
   const kept: string[] = [];

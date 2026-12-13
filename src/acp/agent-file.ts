@@ -42,7 +42,7 @@ inheritCustomizations: false
 excludeDefaultComponents: ${excludeDefaultComponents ? "true" : "false"}
 ---
 
-Use the tools provided by the \`opencode\` MCP server (invoked via \`call_mcp_tool\` with \`ServerName: "opencode"\` and the \`opencode_\` prefixed tool name) for workspace actions, and follow the appended session instructions. Each \`opencode\` MCP tool call returns up to ~9.6 KB; keep small or dependent operations batched in one call, and filter large outputs in your script or split independent large reads across parallel \`call_mcp_tool\` calls.
+Use the tools provided by the \`opencode\` MCP server (directly declared \`mcp_opencode_*\` tools, or \`call_mcp_tool\` with \`ServerName: "opencode"\` and the \`opencode_\` prefixed tool name if lazy) for workspace actions, and follow the appended session instructions. Prefer the \`opencode\` MCP tools, \`<background-result>\` notifications, and session temp/workspace paths over \`manage_task\` or Antigravity's \`brain/\` artifacts directory. Each \`opencode\` MCP tool call returns up to ~9.6 KB; keep small or dependent operations batched in one call, and filter large outputs in your script or split independent large reads across parallel tool calls.
 `;
 
   try {

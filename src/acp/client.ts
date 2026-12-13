@@ -267,11 +267,16 @@ export class AgyAcpClient {
     readonly sessionId: string;
     readonly cwd: string;
     readonly mcpServers: readonly AcpHttpMcpServer[];
+    readonly forkMessageId?: string;
   }): Promise<AcpSessionResult> {
+    const _meta = params.forkMessageId
+      ? { jetbrains: { air: { fork: { messageId: params.forkMessageId } } } }
+      : undefined;
     return this.call<AcpSessionResult>("session/fork", {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers,
+      ...(_meta ? { _meta } : {}),
     });
   }
 
@@ -294,6 +299,10 @@ export class AgyAcpClient {
 
   setConfigOption(sessionId: string, configId: string, value: string): Promise<unknown> {
     return this.call("session/set_config_option", { sessionId, configId, value });
+  }
+
+  setMode(sessionId: string, modeId: string): Promise<unknown> {
+    return this.call("session/set_mode", { sessionId, modeId });
   }
 
   prompt(sessionId: string, prompt: readonly AcpPromptBlock[]): Promise<AcpPromptResult> {

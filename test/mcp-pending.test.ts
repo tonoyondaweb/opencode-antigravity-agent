@@ -137,4 +137,47 @@ describe("OpenCodeMcpServer & PendingTools", () => {
       await server.close();
     }
   });
+
+  test("marks tools with antigravity/alwaysLoad up to eager count and byte budgets, and honors eagerTools: false", async () => {
+    const pending = new PendingTools();
+    const bigTool: LanguageModelV3FunctionTool = {
+      type: "function",
+      name: "huge",
+      description: "X".repeat(500),
+      inputSchema: { type: "object", properties: { payload: { type: "string" } } },
+    };
+
+    const budgeted = await OpenCodeMcpServer.start([readTool, editTool, bigTool], pending, {
+      maxEagerTools: 5,
+      maxEagerSchemaBytes: 400,
+    });
+    try {
+      const listRes = await rpc(budgeted.endpointUrl, "tools/list");
+      const tools = (listRes.result?.tools ?? []) as Array<{
+        name: string;
+        _meta?: Record<string, unknown>;
+      }>;
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      expect(byName.get("opencode_read")?._meta).toEqual({ "antigravity/alwaysLoad": true });
+      expect(byName.get("opencode_edit")?._meta).toEqual({ "antigravity/alwaysLoad": true });
+      // Overflow tool stays lazy without _meta so Antigravity's customization budget isn't tripped
+      expect(byName.get("opencode_huge")?._meta).toBeUndefined();
+    } finally {
+      await budgeted.close();
+    }
+
+    const lazyServer = await OpenCodeMcpServer.start([readTool, editTool], pending, {
+      eagerTools: false,
+    });
+    try {
+      const listRes = await rpc(lazyServer.endpointUrl, "tools/list");
+      const tools = (listRes.result?.tools ?? []) as Array<{
+        name: string;
+        _meta?: Record<string, unknown>;
+      }>;
+      expect(tools.every((t) => t._meta === undefined)).toBe(true);
+    } finally {
+      await lazyServer.close();
+    }
+  });
 });
