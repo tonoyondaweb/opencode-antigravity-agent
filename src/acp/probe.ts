@@ -53,7 +53,9 @@ async function readEmailFromAcpLogs(profile: ProfileConfig): Promise<string | un
 }
 
 export async function probeProfile(config: PluginConfig, profile: ProfileConfig, cwd: string): Promise<ProbeResult> {
-  await ensureBridgeAgentFile(config.agentName, profile);
+  await ensureBridgeAgentFile(config.agentName, profile, {
+    excludeDefaultComponents: config.excludeDefaultComponents,
+  });
 
   let reportedContextWindow = DEFAULT_CONTEXT_WINDOW;
   const client = await AgyAcpClient.start({

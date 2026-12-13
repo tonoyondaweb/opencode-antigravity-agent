@@ -96,7 +96,7 @@ describe("SyncDecision", () => {
     expect(decideSync(switchedBack, record)).toEqual({ kind: "catch-up", start: 3 });
   });
 
-  test("returns changed when system prompt changes mid-session (e.g. build -> plan)", () => {
+  test("returns continue with systemChanged when base system prompt changes mid-session (e.g. build -> plan)", () => {
     const turn1: LanguageModelV3Prompt = [{ role: "system", content: "Mode: build" }, userMsg("hello")];
     const record = {
       groups: fingerprintPrompt(turn1),
@@ -110,7 +110,18 @@ describe("SyncDecision", () => {
       assistantMsg("hi"),
       userMsg("now plan"),
     ];
-    expect(decideSync(turn2Plan, record)).toEqual({ kind: "changed", start: 0 });
+    expect(decideSync(turn2Plan, record)).toEqual({ kind: "continue", start: 3, systemChanged: true });
+
+    // If another provider also answered in between, returns catch-up with systemChanged: true
+    const turn2CatchUp: LanguageModelV3Prompt = [
+      { role: "system", content: "Mode: plan" },
+      userMsg("hello"),
+      assistantMsg("hi"),
+      userMsg("ask other"),
+      assistantMsg("other reply"),
+      userMsg("now plan"),
+    ];
+    expect(decideSync(turn2CatchUp, record)).toEqual({ kind: "catch-up", start: 3, systemChanged: true });
   });
 
   test("ignores mid-conversation system updates in fingerprintSystemPrompt so cache stays warm", () => {

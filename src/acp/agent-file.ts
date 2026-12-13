@@ -4,35 +4,45 @@ import os from "node:os";
 import path from "node:path";
 import type { ProfileConfig } from "../config.js";
 
+export interface BridgeAgentFileOptions {
+  /**
+   * Whether to set `excludeDefaultComponents: true` in the custom agent frontmatter.
+   * Defaults to `false` so Antigravity's default prompt components stay intact while
+   * built-in tools remain disabled (`tools: []`) in favor of OpenCode's MCP tools.
+   */
+  readonly excludeDefaultComponents?: boolean;
+}
+
 /**
- * Writes the isolated custom agent definition used with `agy acp --agent <name>`.
- * Setting `tools: []`, `inheritCustomizations: false`, and `excludeDefaultComponents: true`
- * strips Antigravity's built-in tools and default prompt blocks so OpenCode's MCP tools
- * and instructions remain the single source of truth.
+ * Writes the custom agent definition used with `agy acp --agent <name>`.
+ * Setting `tools: []` and `inheritCustomizations: false` ensures workspace tool calls
+ * route through the `opencode` MCP server so OpenCode owns permissions, diffs, and execution.
  *
  * Uses write-if-changed + atomic temp-file rename so concurrent session/subagent startups
  * never observe a partially written file.
  */
-export async function ensureBridgeAgentFile(agentName: string, profile: ProfileConfig): Promise<string> {
+export async function ensureBridgeAgentFile(
+  agentName: string,
+  profile: ProfileConfig,
+  options?: BridgeAgentFileOptions,
+): Promise<string> {
   const geminiRoot = profile.geminiDir ?? path.join(os.homedir(), ".gemini");
   const agentsDir = path.join(geminiRoot, "config", "agents");
   await fs.mkdir(agentsDir, { recursive: true });
 
+  const excludeDefaultComponents = options?.excludeDefaultComponents === true;
   const filePath = path.join(agentsDir, `${agentName}.agent.md`);
   const content = `---
 name: ${agentName}
-description: Minimal OpenCode bridge agent (built-in tools disabled; uses OpenCode MCP tools)
+description: OpenCode ACP agent using OpenCode MCP tools
 mainAgent: true
 subagent: false
 tools: []
 inheritCustomizations: false
-excludeDefaultComponents: true
+excludeDefaultComponents: ${excludeDefaultComponents ? "true" : "false"}
 ---
 
-You are operating inside OpenCode.
-- Use ONLY the tools exposed by the \`opencode\` MCP server (invoked via \`call_mcp_tool\` with \`ServerName: "opencode"\` and the \`opencode_\` prefixed tool name).
-- NEVER call Antigravity's built-in \`manage_task\` tool; task and subagent orchestration is handled by OpenCode.
-- Follow the workspace instructions and role constraints supplied by OpenCode.
+Use the tools provided by the \`opencode\` MCP server (invoked via \`call_mcp_tool\` with \`ServerName: "opencode"\` and the \`opencode_\` prefixed tool name) for workspace actions, and follow the appended session instructions. Each \`opencode\` MCP tool call returns up to ~9.6 KB; keep small or dependent operations batched in one call, and filter large outputs in your script or split independent large reads across parallel \`call_mcp_tool\` calls.
 `;
 
   try {

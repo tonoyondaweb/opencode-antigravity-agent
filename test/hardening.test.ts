@@ -133,8 +133,13 @@ describe("Hardening: buffering, locking, abort, client, retry, agent file", () =
     expect(order).toEqual(["start1", "end1", "start2"]);
     const { session, fake } = makeFakeSession({ opencodeSessionId: "ses_resume" });
     (manager as unknown as { live: Map<string, unknown> }).live.set(profile.id + "::ses_resume", session);
-    (fake as { idleTimer?: ReturnType<typeof setTimeout> }).idleTimer = setTimeout(() => undefined, 10000);
-    (manager as unknown as Record<string, unknown>).executeStep = async (_s: unknown, _r: unknown, startOrResume: () => Promise<void>) => { await startOrResume(); };
+    const initialTimer = setTimeout(() => undefined, 10000);
+    (fake as { idleTimer?: ReturnType<typeof setTimeout> }).idleTimer = initialTimer;
+    let timerDuringStep: unknown = "unset";
+    (manager as unknown as Record<string, unknown>).executeStep = async (_s: unknown, _r: unknown, startOrResume: () => Promise<void>) => {
+      timerDuringStep = (fake as { idleTimer?: unknown }).idleTimer;
+      await startOrResume();
+    };
     const resume = (manager as unknown as { resumeWaitingTurn: (...a: unknown[]) => Promise<void> }).resumeWaitingTurn.bind(manager);
     await resume(session, {
       tools: [],
@@ -142,7 +147,12 @@ describe("Hardening: buffering, locking, abort, client, retry, agent file", () =
       emit: () => undefined,
       signal: new AbortController().signal,
     }, []);
-    expect((fake as { idleTimer?: unknown }).idleTimer).toBeUndefined();
+    expect(timerDuringStep).toBeUndefined();
+    // Completed turn arms a fresh idle timer automatically so idle sessions cannot leak.
+    const nextTimer = (fake as { idleTimer?: ReturnType<typeof setTimeout> }).idleTimer;
+    expect(nextTimer).toBeDefined();
+    expect(nextTimer).not.toBe(initialTimer);
+    if (nextTimer) clearTimeout(nextTimer);
   });
 
   test("AgyAcpClient drains >64KB stderr, replies -32601, times out, and rejects bad spawn paths", async () => {

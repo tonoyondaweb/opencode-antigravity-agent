@@ -123,7 +123,7 @@ describe("OpenCodeMcpServer & PendingTools", () => {
       const content = (callRes.result?.content ?? []) as Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
       expect(content.length).toBe(2);
       expect(content[0]?.type).toBe("text");
-      expect(content[0]?.text).toContain("[Output truncated at 1000 chars (total 2500 chars).");
+      expect(content[0]?.text).toContain("[Output truncated at 1000 B cap (raw 2500 B).");
       expect(content[1]).toEqual({ type: "image", data: "AQID", mimeType: "image/png" });
 
       // Verify full output was written to the saved temp file

@@ -24,8 +24,12 @@ export const DEFAULT_CATALOG_REFRESH_TTL_MS = 60 * 60_000;
  * is not yet listed in models.dev, preventing `released: 0` (1970) from sorting it to the bottom.
  */
 export const DEFAULT_MODEL_RELEASED_MS = Date.UTC(2026, 0, 1);
-/** Conservative KV prompt-cache TTL advertised on Antigravity providers and models. */
-export const DEFAULT_CACHE_TTL = "5m" as const;
+/**
+ * KV prompt-cache TTL advertised on Antigravity providers and models.
+ * Aligned with the 30m local session idle timeout (`idleTimeoutMs`) and empirical Antigravity
+ * warm-cache measurements past 30m (idle compaction at 0.85x fires at 25m 30s on a live session).
+ */
+export const DEFAULT_CACHE_TTL = "30m" as const;
 /** Standard per-turn output token limits when a model is not yet listed in canonical models.dev catalogs. */
 export const DEFAULT_OUTPUT_LIMIT_CLAUDE = 64_000;
 export const DEFAULT_OUTPUT_LIMIT_GEMINI = 65_536;

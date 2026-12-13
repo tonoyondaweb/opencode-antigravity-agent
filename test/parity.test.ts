@@ -717,14 +717,18 @@ describe("Interface Parity: Settings, Limits, Compatibility, Response Metadata, 
     const sonnet = entry.models.find((m) => m.id === "claude-sonnet-5-5")!;
     const lite = entry.models.find((m) => m.id === "gemini-flash-lite")!;
 
-    // Settings
+    // Settings: unified 30m cache TTL across Gemini and Claude models
     expect(g25.settings).toEqual({
       compaction: { type: "summary" },
-      cache: { ttl: "5m", warming: false },
+      cache: { ttl: DEFAULT_CACHE_TTL, warming: false },
+    });
+    expect(neon.settings).toEqual({
+      compaction: { type: "summary" },
+      cache: { ttl: DEFAULT_CACHE_TTL, warming: false },
     });
     expect(sonnet.settings).toEqual({
       compaction: { type: "summary" },
-      cache: { ttl: "5m", warming: false },
+      cache: { ttl: DEFAULT_CACHE_TTL, warming: false },
     });
 
     // Limits: context headroom preserved, input clamped <= effectiveContext, output > 0
@@ -769,6 +773,7 @@ describe("Interface Parity: Settings, Limits, Compatibility, Response Metadata, 
     expect(inferModelOutputLimit("claude-opus-5-5", "claude-opus", 136_000)).toBe(64_000);
     expect(inferModelInputLimit(100_000, { input: 80_000 })).toBe(80_000);
     expect(inferModelInputLimit(100_000, { input: 200_000 })).toBe(100_000);
+    expect(DEFAULT_CACHE_TTL).toBe("30m");
 
     await handle.dispose();
   });
@@ -934,8 +939,8 @@ describe("Interface Parity: Settings, Limits, Compatibility, Response Metadata, 
     });
 
     expect(optInModelTransforms).toBe(0);
-    expect((optInAdded!.info.settings as { cache: Record<string, unknown> }).cache).toEqual({ ttl: "5m" });
-    expect((optInAdded!.models[0]!.settings as { cache: Record<string, unknown> }).cache).toEqual({ ttl: "5m" });
+    expect((optInAdded!.info.settings as { cache: Record<string, unknown> }).cache).toEqual({ ttl: "30m" });
+    expect((optInAdded!.models[0]!.settings as { cache: Record<string, unknown> }).cache).toEqual({ ttl: "30m" });
   });
 
   test("emits LanguageModelV3 response-metadata in doStream/doGenerate and blocks explicit warming requests when disabled", async () => {

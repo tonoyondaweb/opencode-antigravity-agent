@@ -149,7 +149,7 @@ export class AgyAcpClient {
   static async start(options: AgyAcpClientOptions): Promise<AgyAcpClient> {
     const args: string[] = [
       "acp",
-      "--process-per-session",
+      ...(options.config.processPerSession ? ["--process-per-session"] : []),
       "--include-default-customizations=false",
       "--dangerously-skip-permissions",
       "--agent",
@@ -279,11 +279,16 @@ export class AgyAcpClient {
     readonly sessionId: string;
     readonly cwd: string;
     readonly mcpServers: readonly AcpHttpMcpServer[];
+    readonly appendSystemPrompt?: string;
   }): Promise<AcpSessionResult> {
+    const _meta = params.appendSystemPrompt
+      ? { antigravity: { systemPrompt: { append: params.appendSystemPrompt } } }
+      : undefined;
     return this.call<AcpSessionResult>("session/resume", {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers,
+      ...(_meta ? { _meta } : {}),
     });
   }
 

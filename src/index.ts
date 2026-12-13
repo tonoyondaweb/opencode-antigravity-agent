@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin";
-import { isCacheWarmingAllowed, profileProviderId, resolvePluginConfig } from "./config.js";
+import { isCacheWarmingAllowed, profileProviderId, resolvePluginConfig, resolveTitleModel } from "./config.js";
 import { registerProfileHooks } from "./hooks.js";
 import {
   buildNeedsAuthStatus,
@@ -22,6 +22,7 @@ export default Plugin.define({
     const config = resolvePluginConfig(ctx.options as Readonly<Record<string, unknown>> | undefined);
     const bindingStore = createPluginSessionBindingStore(ctx.storage);
     const managers = new Map<string, SessionManager>();
+    const managersByProvider = new Map<string, SessionManager>();
     const refreshers = new Map<string, () => Promise<void>>();
     const warmingEnforcers: Array<() => Promise<void>> = [];
     const providerDisposers: Array<() => Promise<void>> = [];
@@ -53,6 +54,7 @@ export default Plugin.define({
           },
         });
         managers.set(profile.id, sessions);
+        managersByProvider.set(providerID, sessions);
 
         // Register integration methods and sync any pre-configured opencode.json profile connection
         // before registering the provider so sourceConnection & connection status are immediately active.
@@ -75,7 +77,11 @@ export default Plugin.define({
         }
         providerDisposers.push(dispose);
 
-        await registerProfileHooks(ctx, profile, sessions, { allowCacheWarming });
+        await registerProfileHooks(ctx, profile, sessions, {
+          allowCacheWarming,
+          titleModel: resolveTitleModel(config, profile),
+          resolveSessionManager: (targetProviderID) => managersByProvider.get(targetProviderID),
+        });
       }),
     );
 
@@ -123,6 +129,12 @@ export default Plugin.define({
             if (!sessionID) continue;
             await Promise.all([...managers.values()].map((m) => m.retire(sessionID, { dropBinding: true })));
           } else if (event.type === "session.idle") {
+            const sessionID = (event.data as { sessionID?: string } | undefined)?.sessionID;
+            if (sessionID) {
+              for (const m of managers.values()) {
+                m.markIdle(sessionID);
+              }
+            }
             // Keep quota warm after completed turns (throttled & non-blocking).
             quotaService.refreshInBackground();
           } else if (

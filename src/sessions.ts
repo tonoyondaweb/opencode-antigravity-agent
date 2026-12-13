@@ -17,6 +17,7 @@ import {
 import {
   appendTurnConstraints,
   convertPromptSliceToAcp,
+  diffSystemPrompt,
   extractSystemPrompt,
   extractSystemUpdatesAfterTrailingTools,
   extractSystemUpdatesSince,
@@ -59,6 +60,7 @@ export interface SessionManagerCallbacks {
 interface ClientHandle {
   readonly client: AgyAcpClient;
   readonly listeners: Map<string, (update: AcpSessionUpdate) => void>;
+  readonly profileKey?: string;
   refCount: number;
 }
 
@@ -81,6 +83,8 @@ interface LiveSession {
   agySessionId: string;
   currentModelId?: string;
   currentEffort?: string;
+  initialSystemPrompt?: string;
+  lastSystemPrompt?: string;
   history?: SessionHistoryRecord;
   lastUsedTokens?: number;
   turnSteps?: number;
@@ -95,7 +99,9 @@ interface LiveSession {
 }
 
 function profileIdentityKey(profile: ProfileConfig, config?: PluginConfig): string {
-  return `${profile.id}|${profile.authMode}|${profile.geminiDir ?? ""}|${profile.appDataDir ?? ""}|${profile.gcpProject ?? ""}|${profile.gcpLocation ?? ""}|${config?.agyPath ?? ""}|${config?.agentName ?? ""}`;
+  const edcSuffix = config?.excludeDefaultComponents ? "|edc=1" : "";
+  const ppsSuffix = config?.processPerSession ? "|pps=1" : "";
+  return `${profile.id}|${profile.authMode}|${profile.geminiDir ?? ""}|${profile.appDataDir ?? ""}|${profile.gcpProject ?? ""}|${profile.gcpLocation ?? ""}|${config?.agyPath ?? ""}|${config?.agentName ?? ""}${edcSuffix}${ppsSuffix}`;
 }
 
 /**
@@ -134,6 +140,8 @@ function extractBetweenTurnSystemUpdates(
 export class SessionManager {
   private readonly live = new Map<string, LiveSession>();
   private readonly sessionLocks = new Map<string, Promise<void>>();
+  private readonly sharedClients = new Map<string, ClientHandle>();
+  private readonly startingClients = new Map<string, Promise<ClientHandle>>();
 
   constructor(
     private readonly config: PluginConfig,
@@ -172,6 +180,104 @@ export class SessionManager {
     }
   }
 
+  private scheduleIdleTimer(session: LiveSession): void {
+    this.clearIdleTimer(session);
+    if (this.config.idleTimeoutMs <= 0) return;
+    const opencodeSessionId = session.opencodeSessionId;
+    const k = this.key(opencodeSessionId);
+    session.idleTimer = setTimeout(() => {
+      void this.withSessionLock(k, async () => {
+        if (this.live.get(k) !== session) return;
+        if (session.activeStep || session.pendingTools.hasPending || session.activePromptPromise) return;
+        await this.retireUnlocked(opencodeSessionId, false);
+      }).catch(() => undefined);
+    }, this.config.idleTimeoutMs);
+    session.idleTimer.unref?.();
+  }
+
+  private async acquireClientHandle(
+    effectiveConfig: PluginConfig,
+    profile: ProfileConfig,
+    profileKey: string,
+    rpcTimeoutMs?: number,
+    extraEnv?: Readonly<Record<string, string>>,
+  ): Promise<ClientHandle> {
+    if (!effectiveConfig.processPerSession) {
+      const existing = this.sharedClients.get(profileKey);
+      if (existing && !existing.client.isClosed) {
+        existing.refCount += 1;
+        return existing;
+      }
+
+      const inflight = this.startingClients.get(profileKey);
+      if (inflight) {
+        const started = await inflight;
+        if (!started.client.isClosed) {
+          started.refCount += 1;
+          return started;
+        }
+      }
+
+      const startPromise = (async (): Promise<ClientHandle> => {
+        const listeners = new Map<string, (update: AcpSessionUpdate) => void>();
+        let handleRef: ClientHandle | undefined;
+        const client = await AgyAcpClient.start({
+          config: effectiveConfig,
+          profile,
+          cwd: this.cwd,
+          rpcTimeoutMs,
+          extraEnv,
+          onUpdate: (sid, update) => {
+            listeners.get(sid)?.(update);
+          },
+          onExit: () => {
+            if (handleRef && this.sharedClients.get(profileKey) === handleRef) {
+              this.sharedClients.delete(profileKey);
+            }
+          },
+        });
+        const handle: ClientHandle = { client, listeners, profileKey, refCount: 0 };
+        handleRef = handle;
+        this.sharedClients.set(profileKey, handle);
+        return handle;
+      })();
+
+      this.startingClients.set(profileKey, startPromise);
+      try {
+        const handle = await startPromise;
+        handle.refCount += 1;
+        return handle;
+      } finally {
+        if (this.startingClients.get(profileKey) === startPromise) {
+          this.startingClients.delete(profileKey);
+        }
+      }
+    }
+
+    const listeners = new Map<string, (update: AcpSessionUpdate) => void>();
+    const client = await AgyAcpClient.start({
+      config: effectiveConfig,
+      profile,
+      cwd: this.cwd,
+      rpcTimeoutMs,
+      extraEnv,
+      onUpdate: (sid, update) => {
+        listeners.get(sid)?.(update);
+      },
+    });
+    return { client, listeners, refCount: 1 };
+  }
+
+  private releaseClientHandle(handle: ClientHandle): void {
+    handle.refCount = Math.max(0, handle.refCount - 1);
+    if (handle.refCount === 0) {
+      if (handle.profileKey && this.sharedClients.get(handle.profileKey) === handle) {
+        this.sharedClients.delete(handle.profileKey);
+      }
+      handle.client.close();
+    }
+  }
+
   private async persistBinding(session: LiveSession): Promise<void> {
     if (!this.bindingStore || !session.history) return;
     await this.bindingStore.set(this.profile.id, {
@@ -182,6 +288,9 @@ export class SessionManager {
       cwd: this.cwd,
       history: session.history,
       lastUsedTokens: session.lastUsedTokens,
+      ...(session.mcpServer.port > 0 ? { mcpPort: session.mcpServer.port } : {}),
+      ...(session.initialSystemPrompt !== undefined ? { initialSystemPrompt: session.initialSystemPrompt } : {}),
+      ...(session.lastSystemPrompt !== undefined ? { lastSystemPrompt: session.lastSystemPrompt } : {}),
       updatedAt: Date.now(),
     });
   }
@@ -203,10 +312,7 @@ export class SessionManager {
     session.pendingTools.cancelAll(cancelReason);
     session.handle.listeners.delete(session.agySessionId);
     await session.handle.client.closeSession(session.agySessionId);
-    session.handle.refCount = Math.max(0, session.handle.refCount - 1);
-    if (session.handle.refCount === 0) {
-      session.handle.client.close();
-    }
+    this.releaseClientHandle(session.handle);
     await session.mcpServer.close();
   }
 
@@ -253,15 +359,7 @@ export class SessionManager {
       return;
     }
 
-    this.clearIdleTimer(session);
-    if (this.config.idleTimeoutMs <= 0) return;
-    session.idleTimer = setTimeout(() => {
-      void this.withSessionLock(k, async () => {
-        if (this.live.get(k) !== session) return;
-        if (session.activeStep || session.pendingTools.hasPending || session.activePromptPromise) return;
-        await this.retireUnlocked(opencodeSessionId, false);
-      }).catch(() => undefined);
-    }, this.config.idleTimeoutMs);
+    this.scheduleIdleTimer(session);
   }
 
   private async retireUnlocked(opencodeSessionId: string, dropBinding = false): Promise<void> {
@@ -291,6 +389,10 @@ export class SessionManager {
         await this.releaseSession(session, "Plugin shutting down.");
       }),
     );
+    for (const [key, handle] of [...this.sharedClients.entries()]) {
+      this.sharedClients.delete(key);
+      handle.client.close();
+    }
   }
 
   async runTurn(req: RunTurnRequest): Promise<void> {
@@ -381,9 +483,31 @@ export class SessionManager {
     const startIndex = session.history ? sync.start : 0;
     const betweenSystemUpdates = session.history
       ? extractBetweenTurnSystemUpdates(req.prompt, startIndex)
-      : undefined;
+      : [];
+    const inlineSystemUpdates = [...betweenSystemUpdates];
+    const currentBaseSystem = extractSystemPrompt(req.prompt);
+    if (
+      session.history &&
+      (sync.kind === "continue" || sync.kind === "catch-up") &&
+      sync.systemChanged
+    ) {
+      if (currentBaseSystem) {
+        const systemDelta = diffSystemPrompt(
+          session.lastSystemPrompt ?? session.initialSystemPrompt,
+          currentBaseSystem,
+        );
+        if (systemDelta) {
+          inlineSystemUpdates.unshift(systemDelta);
+        }
+      }
+    }
     const blocks = appendTurnConstraints(
-      convertPromptSliceToAcp(req.prompt, startIndex, undefined, betweenSystemUpdates),
+      convertPromptSliceToAcp(
+        req.prompt,
+        startIndex,
+        undefined,
+        inlineSystemUpdates.length > 0 ? inlineSystemUpdates : undefined,
+      ),
       {
         toolChoice: req.toolChoice,
         responseFormat: req.responseFormat,
@@ -401,12 +525,18 @@ export class SessionManager {
 
     if (this.live.get(k) === session) {
       session.lastActiveAt = Date.now();
+      if (currentBaseSystem !== undefined) {
+        session.lastSystemPrompt = currentBaseSystem;
+      }
       session.history = {
         groups: fingerprintPrompt(req.prompt),
         systemHash: fingerprintSystemPrompt(req.prompt),
         expectingAssistantReply: !session.pendingTools.hasPending,
       };
       await this.persistBinding(session);
+      if (!session.pendingTools.hasPending && !session.activePromptPromise) {
+        this.scheduleIdleTimer(session);
+      }
     }
   }
 
@@ -439,11 +569,24 @@ export class SessionManager {
     const profile = effective.profile;
     const effectiveConfig = effective.config;
     const profileKey = profileIdentityKey(profile, effectiveConfig);
-    const systemHash = fingerprintSystemPrompt(req.prompt);
-    await ensureBridgeAgentFile(effectiveConfig.agentName, profile);
+    await ensureBridgeAgentFile(effectiveConfig.agentName, profile, {
+      excludeDefaultComponents: effectiveConfig.excludeDefaultComponents,
+    });
+    const persistedCandidate =
+      allowResume && this.bindingStore
+        ? await this.bindingStore.get(this.profile.id, opencodeSessionId)
+        : undefined;
+    const reusablePersisted =
+      persistedCandidate &&
+      persistedCandidate.profileKey === profileKey &&
+      persistedCandidate.cwd === this.cwd
+        ? persistedCandidate
+        : undefined;
+
     const pendingTools = new PendingTools();
     const mcpServer = await OpenCodeMcpServer.start(req.tools, pendingTools, {
       maxOutputChars: effectiveConfig.maxMcpToolOutputChars,
+      preferredPort: reusablePersisted?.mcpPort,
     });
 
     // 1. Live fork fast path: if forked from another live idle OpenCode session on the same profile.
@@ -455,8 +598,7 @@ export class SessionManager {
         source.handle.client.supportsFork &&
         !source.pendingTools.hasPending &&
         !source.activePromptPromise &&
-        source.profileKey === profileKey &&
-        source.history?.systemHash === systemHash;
+        source.profileKey === profileKey;
 
       if (canShareFork) {
         try {
@@ -475,6 +617,8 @@ export class SessionManager {
             agySessionId: forked.sessionId,
             currentModelId: source.currentModelId,
             currentEffort: source.currentEffort,
+            initialSystemPrompt: source.initialSystemPrompt,
+            lastSystemPrompt: source.lastSystemPrompt ?? source.initialSystemPrompt,
             history: source.history,
             lastUsedTokens: source.lastUsedTokens,
             lastActiveAt: Date.now(),
@@ -489,53 +633,51 @@ export class SessionManager {
       }
     }
 
-    const listeners = new Map<string, (update: AcpSessionUpdate) => void>();
-    let client: AgyAcpClient | undefined;
+    let handle: ClientHandle | undefined;
     try {
-      client = await AgyAcpClient.start({
-        config: effectiveConfig,
+      handle = await this.acquireClientHandle(
+        effectiveConfig,
         profile,
-        cwd: this.cwd,
-        rpcTimeoutMs: effective.rpcTimeoutMs,
-        extraEnv: effective.extraEnv,
-        onUpdate: (sid, update) => {
-          listeners.get(sid)?.(update);
-        },
-      });
+        profileKey,
+        effective.rpcTimeoutMs,
+        effective.extraEnv,
+      );
+      const client = handle.client;
 
       const mcpServers = [{ type: "http" as const, name: "opencode", url: mcpServer.endpointUrl, headers: [] }];
 
       // 2. Persisted binding fast path: reattach an evicted/restarted session via `session/resume`.
-      if (allowResume && client.supportsResume && this.bindingStore) {
-        const persisted = await this.bindingStore.get(this.profile.id, opencodeSessionId);
-        if (persisted && persisted.profileKey === profileKey && persisted.cwd === this.cwd) {
-          const resumeSync = decideSync(req.prompt, persisted.history);
-          if (resumeSync.kind === "continue" || resumeSync.kind === "catch-up") {
-            try {
-              const resumed = await client.resumeSession({
-                sessionId: persisted.agySessionId,
-                cwd: this.cwd,
-                mcpServers,
-              });
-              const resumedSession: LiveSession = {
-                opencodeSessionId,
-                profileKey,
-                handle: { client, listeners, refCount: 1 },
-                mcpServer,
-                pendingTools,
-                agySessionId: resumed.sessionId || persisted.agySessionId,
-                history: persisted.history,
-                lastUsedTokens: persisted.lastUsedTokens,
-                lastActiveAt: Date.now(),
-                bufferedUpdates: [],
-                bufferedToolCalls: [],
-              };
-              this.attachPersistentSessionHandlers(resumedSession);
-              return resumedSession;
-            } catch {
-              // Session no longer exists on disk -> fall through to session/new on the same client.
-              await this.deleteBinding(opencodeSessionId);
-            }
+      if (allowResume && client.supportsResume && reusablePersisted) {
+        const resumeSync = decideSync(req.prompt, reusablePersisted.history);
+        if (resumeSync.kind === "continue" || resumeSync.kind === "catch-up") {
+          const resumeSystemAppend = reusablePersisted.initialSystemPrompt ?? extractSystemPrompt(req.prompt);
+          try {
+            const resumed = await client.resumeSession({
+              sessionId: reusablePersisted.agySessionId,
+              cwd: this.cwd,
+              mcpServers,
+              appendSystemPrompt: resumeSystemAppend,
+            });
+            const resumedSession: LiveSession = {
+              opencodeSessionId,
+              profileKey,
+              handle,
+              mcpServer,
+              pendingTools,
+              agySessionId: resumed.sessionId || reusablePersisted.agySessionId,
+              initialSystemPrompt: resumeSystemAppend,
+              lastSystemPrompt: reusablePersisted.lastSystemPrompt ?? resumeSystemAppend,
+              history: reusablePersisted.history,
+              lastUsedTokens: reusablePersisted.lastUsedTokens,
+              lastActiveAt: Date.now(),
+              bufferedUpdates: [],
+              bufferedToolCalls: [],
+            };
+            this.attachPersistentSessionHandlers(resumedSession);
+            return resumedSession;
+          } catch {
+            // Session no longer exists on disk -> fall through to session/new on the same client.
+            await this.deleteBinding(opencodeSessionId);
           }
         }
       }
@@ -553,8 +695,7 @@ export class SessionManager {
         if (
           persistedSource &&
           persistedSource.profileKey === profileKey &&
-          persistedSource.cwd === this.cwd &&
-          persistedSource.history.systemHash === systemHash
+          persistedSource.cwd === this.cwd
         ) {
           try {
             await client.resumeSession({
@@ -572,10 +713,12 @@ export class SessionManager {
               const forkedSession: LiveSession = {
                 opencodeSessionId,
                 profileKey,
-                handle: { client, listeners, refCount: 1 },
+                handle,
                 mcpServer,
                 pendingTools,
                 agySessionId: forked.sessionId,
+                initialSystemPrompt: persistedSource.initialSystemPrompt,
+                lastSystemPrompt: persistedSource.lastSystemPrompt ?? persistedSource.initialSystemPrompt,
                 history: persistedSource.history,
                 lastUsedTokens: persistedSource.lastUsedTokens,
                 lastActiveAt: Date.now(),
@@ -604,10 +747,12 @@ export class SessionManager {
       const liveSession: LiveSession = {
         opencodeSessionId,
         profileKey,
-        handle: { client, listeners, refCount: 1 },
+        handle,
         mcpServer,
         pendingTools,
         agySessionId: created.sessionId,
+        initialSystemPrompt: systemAppend,
+        lastSystemPrompt: systemAppend,
         lastActiveAt: Date.now(),
         bufferedUpdates: [],
         bufferedToolCalls: [],
@@ -615,7 +760,9 @@ export class SessionManager {
       this.attachPersistentSessionHandlers(liveSession);
       return liveSession;
     } catch (err) {
-      client?.close();
+      if (handle) {
+        this.releaseClientHandle(handle);
+      }
       await mcpServer.close();
       throw err;
     }
@@ -684,6 +831,9 @@ export class SessionManager {
         expectingAssistantReply: !session.pendingTools.hasPending,
       };
       await this.persistBinding(session);
+      if (!session.pendingTools.hasPending && !session.activePromptPromise) {
+        this.scheduleIdleTimer(session);
+      }
     }
   }
 
@@ -1009,7 +1159,9 @@ export class SessionManager {
 
     // 2. Persisted in-place compaction path (`session/resume` on the same `agySessionId` without forking)
     //    or isolated ephemeral fallback if no compatible persisted binding exists.
-    await ensureBridgeAgentFile(effectiveConfig.agentName, profile);
+    await ensureBridgeAgentFile(effectiveConfig.agentName, profile, {
+      excludeDefaultComponents: effectiveConfig.excludeDefaultComponents,
+    });
     const persistedParent = this.bindingStore
       ? await this.bindingStore.get(this.profile.id, sourceSessionId)
       : undefined;
@@ -1017,19 +1169,14 @@ export class SessionManager {
     const converter = createStreamConverter({ initialUsedTokens: persistedParent?.lastUsedTokens });
     let activeSid = "";
     let resumedExisting = false;
-    const client = await AgyAcpClient.start({
-      config: effectiveConfig,
+    const handle = await this.acquireClientHandle(
+      effectiveConfig,
       profile,
-      cwd: this.cwd,
-      rpcTimeoutMs: effective.rpcTimeoutMs,
-      extraEnv: effective.extraEnv,
-      onUpdate: (sid, update) => {
-        if (sid !== activeSid) return;
-        for (const part of converter.pushUpdate(update)) {
-          req.emit(part);
-        }
-      },
-    });
+      profileKey,
+      effective.rpcTimeoutMs,
+      effective.extraEnv,
+    );
+    const client = handle.client;
 
     try {
       let blocks: ReturnType<typeof appendTurnConstraints> | undefined;
@@ -1046,6 +1193,7 @@ export class SessionManager {
             sessionId: persistedParent.agySessionId,
             cwd: this.cwd,
             mcpServers: [],
+            appendSystemPrompt: persistedParent.initialSystemPrompt,
           });
           activeSid = resumed.sessionId || persistedParent.agySessionId;
           resumedExisting = true;
@@ -1068,6 +1216,12 @@ export class SessionManager {
         });
       }
 
+      handle.listeners.set(activeSid, (update) => {
+        for (const part of converter.pushUpdate(update)) {
+          req.emit(part);
+        }
+      });
+
       await client.setConfigOption(activeSid, "model", req.modelId);
       if (req.effort) {
         await client.setConfigOption(activeSid, "thought_level", req.effort).catch(() => undefined);
@@ -1080,9 +1234,10 @@ export class SessionManager {
       await this.deleteBinding(sourceSessionId);
     } finally {
       if (activeSid) {
+        handle.listeners.delete(activeSid);
         await client.closeSession(activeSid).catch(() => undefined);
       }
-      client.close();
+      this.releaseClientHandle(handle);
       if (resumedExisting) {
         await this.deleteBinding(sourceSessionId);
       }
@@ -1169,15 +1324,14 @@ export class SessionManager {
           }
         }
       } finally {
-        parent.handle.refCount -= 1;
-        if (parent.handle.refCount <= 0) {
-          parent.handle.client.close();
-        }
+        this.releaseClientHandle(parent.handle);
       }
     }
 
-    // Ephemeral one-shot worker (tries cold resume+fork for persisted branch parents first)
-    await ensureBridgeAgentFile(effectiveConfig.agentName, profile);
+    // Ephemeral / cold-fork turn on the shared profile process (tries cold resume+fork for persisted branch parents first)
+    await ensureBridgeAgentFile(effectiveConfig.agentName, profile, {
+      excludeDefaultComponents: effectiveConfig.excludeDefaultComponents,
+    });
     const persistedParent =
       isBranch && req.sourceSessionId && this.bindingStore
         ? await this.bindingStore.get(this.profile.id, req.sourceSessionId)
@@ -1185,19 +1339,14 @@ export class SessionManager {
 
     const converter = createStreamConverter({ initialUsedTokens: persistedParent?.lastUsedTokens });
     let activeSid = "";
-    const client = await AgyAcpClient.start({
-      config: effectiveConfig,
+    const handle = await this.acquireClientHandle(
+      effectiveConfig,
       profile,
-      cwd: this.cwd,
-      rpcTimeoutMs: effective.rpcTimeoutMs,
-      extraEnv: effective.extraEnv,
-      onUpdate: (sid, update) => {
-        if (sid !== activeSid) return;
-        for (const part of converter.pushUpdate(update)) {
-          req.emit(part);
-        }
-      },
-    });
+      profileKey,
+      effective.rpcTimeoutMs,
+      effective.extraEnv,
+    );
+    const client = handle.client;
 
     try {
       let blocks: ReturnType<typeof appendTurnConstraints> | undefined;
@@ -1249,6 +1398,12 @@ export class SessionManager {
         });
       }
 
+      handle.listeners.set(activeSid, (update) => {
+        for (const part of converter.pushUpdate(update)) {
+          req.emit(part);
+        }
+      });
+
       await client.setConfigOption(activeSid, "model", req.modelId);
       if (req.effort) {
         await client.setConfigOption(activeSid, "thought_level", req.effort).catch(() => undefined);
@@ -1258,9 +1413,12 @@ export class SessionManager {
       for (const part of converter.finish(res.stopReason, false, res.usage)) {
         req.emit(part);
       }
-      await client.closeSession(activeSid).catch(() => undefined);
     } finally {
-      client.close();
+      if (activeSid) {
+        handle.listeners.delete(activeSid);
+        await client.closeSession(activeSid).catch(() => undefined);
+      }
+      this.releaseClientHandle(handle);
     }
   }
 }

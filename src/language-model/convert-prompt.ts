@@ -27,6 +27,76 @@ export function extractSystemPrompt(prompt: LanguageModelV3Prompt): string | und
   return parts.length > 0 ? parts.join("\n\n") : undefined;
 }
 
+function splitSystemBlocks(text: string): string[] {
+  return text
+    .split(/\n{2,}/)
+    .map((block) => block.trim())
+    .filter((block) => block.length > 0);
+}
+
+/**
+ * Computes a compact paragraph-level diff between the previously delivered base system prompt
+ * and a newly updated base system prompt (e.g. when toggling `build` <-> `plan` mode).
+ *
+ * Returns:
+ * - `undefined` when the two prompts are identical after normalization.
+ * - A compact `<system-update>`-ready delta listing superseded and newly active blocks when
+ *   the delta is meaningfully smaller than resending `current` verbatim (< 75% of `current.length`).
+ * - `current` verbatim whenever `previous` is absent or most of the prompt changed.
+ */
+export function diffSystemPrompt(previous: string | undefined, current: string): string | undefined {
+  const currTrimmed = current.trim();
+  if (!currTrimmed) return undefined;
+  if (!previous || !previous.trim()) return currTrimmed;
+  if (previous.trim() === currTrimmed) return undefined;
+
+  const prevBlocks = splitSystemBlocks(previous);
+  const currBlocks = splitSystemBlocks(currTrimmed);
+
+  const currCounts = new Map<string, number>();
+  for (const b of currBlocks) {
+    currCounts.set(b, (currCounts.get(b) ?? 0) + 1);
+  }
+  const removed: string[] = [];
+  for (const b of prevBlocks) {
+    const remaining = currCounts.get(b) ?? 0;
+    if (remaining > 0) {
+      currCounts.set(b, remaining - 1);
+    } else {
+      removed.push(b);
+    }
+  }
+
+  const prevCounts = new Map<string, number>();
+  for (const b of prevBlocks) {
+    prevCounts.set(b, (prevCounts.get(b) ?? 0) + 1);
+  }
+  const added: string[] = [];
+  for (const b of currBlocks) {
+    const remaining = prevCounts.get(b) ?? 0;
+    if (remaining > 0) {
+      prevCounts.set(b, remaining - 1);
+    } else {
+      added.push(b);
+    }
+  }
+
+  if (removed.length === 0 && added.length === 0) return undefined;
+
+  const sections: string[] = [
+    "Session instructions updated (all other unchanged prior session instructions remain in effect):",
+  ];
+  if (removed.length > 0) {
+    sections.push(`[No longer active — disregard these prior instructions:]\n${removed.join("\n\n")}`);
+  }
+  if (added.length > 0) {
+    sections.push(`[Now active — follow these updated instructions:]\n${added.join("\n\n")}`);
+  }
+
+  const delta = sections.join("\n\n");
+  return delta.length < currTrimmed.length * 0.75 ? delta : currTrimmed;
+}
+
 const PURE_SYSTEM_UPDATE_RE = /^(?:<system-update>[\s\S]*?<\/system-update>\s*)+$/;
 const SYSTEM_UPDATE_BLOCK_RE = /<system-update>([\s\S]*?)<\/system-update>/g;
 

@@ -13,6 +13,12 @@ export interface PersistedSessionBinding {
   readonly cwd: string;
   readonly history: SessionHistoryRecord;
   readonly lastUsedTokens?: number;
+  /** Loopback MCP port used when the session was created (rebound on `session/resume` for KV cache affinity). */
+  readonly mcpPort?: number;
+  /** Original appended system prompt passed to `session/new` (re-passed on `session/resume` for KV cache affinity). */
+  readonly initialSystemPrompt?: string;
+  /** Latest base system prompt delivered to this session (used to compute compact diffs on mode switches). */
+  readonly lastSystemPrompt?: string;
   readonly updatedAt: number;
 }
 

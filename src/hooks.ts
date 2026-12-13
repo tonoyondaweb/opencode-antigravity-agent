@@ -1,9 +1,11 @@
 import type { Plugin } from "@opencode/plugin";
 import {
   extractProviderRuntimeOverrides,
+  parseAntigravityTitleModel,
   type ProfileConfig,
   profileProviderId,
   PROVIDER_PACKAGE,
+  type TitleModelConfig,
 } from "./config.js";
 import { AntigravityLanguageModel } from "./language-model/model.js";
 import {
@@ -46,6 +48,13 @@ function shouldDisableRetry(error: unknown): boolean {
 export interface RegisterProfileHooksOptions {
   /** Whether OpenCode cache warming is permitted for this profile (defaults to `false`). */
   readonly allowCacheWarming?: boolean;
+  /**
+   * Optional Antigravity model used to generate session titles when OpenCode's `agents.title.model`
+   * is not set. Falls back seamlessly to the session's active Antigravity model if unset or failing.
+   */
+  readonly titleModel?: TitleModelConfig;
+  /** Optional lookup for routing `titleModel` to another Antigravity profile's `SessionManager`. */
+  readonly resolveSessionManager?: (providerID: string) => SessionManager | undefined;
 }
 
 export async function registerProfileHooks(
@@ -56,6 +65,7 @@ export async function registerProfileHooks(
 ): Promise<void> {
   const providerID = profileProviderId(profile);
   const allowCacheWarming = options?.allowCacheWarming === true;
+  const titleModel = options?.titleModel;
 
   // 1. Supply our LanguageModelV3 adapter for this Antigravity profile, honoring standard
   //    `providers.<id>` overrides (`event.options`) just like native OpenCode providers.
@@ -67,9 +77,15 @@ export async function registerProfileHooks(
       const overrides = extractProviderRuntimeOverrides(
         event.options as Readonly<Record<string, unknown>> | undefined,
       );
+      const effectiveTitleModel = overrides?.titleModel
+        ? parseAntigravityTitleModel(overrides.titleModel, providerID)
+        : titleModel;
       event.sdk = {
         languageModel: (modelID: string) =>
-          new AntigravityLanguageModel(providerID, modelID, sessions, overrides, allowCacheWarming),
+          new AntigravityLanguageModel(providerID, modelID, sessions, overrides, allowCacheWarming, {
+            titleModel: effectiveTitleModel,
+            resolveSessionManager: options?.resolveSessionManager,
+          }),
       };
     },
     { providerID: providerID as never },
@@ -104,7 +120,7 @@ export async function registerProfileHooks(
     { providerID: providerID as never },
   );
 
-  // 4. Retire finished subagent processes immediately on idle; start idle timer for primary sessions.
+  // 5. Retire finished subagent processes immediately on idle; start idle timer for primary sessions.
   await ctx.session.hook("experimental.idle", async (event) => {
     if (event.background.length > 0) return;
     const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);

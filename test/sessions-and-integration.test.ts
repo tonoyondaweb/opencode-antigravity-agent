@@ -36,7 +36,7 @@ describe("Integration & Bridge Agent & Parallel Tool Calls", () => {
     expect(resolved.profile.gcpLocation).toBe("us-central1");
   });
 
-  test("ensureBridgeAgentFile writes opencode MCP guidance and forbids manage_task", async () => {
+  test("ensureBridgeAgentFile writes neutral opencode MCP guidance and defaults excludeDefaultComponents to false", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-agent-test-"));
     try {
       const profile: ProfileConfig = {
@@ -48,8 +48,14 @@ describe("Integration & Bridge Agent & Parallel Tool Calls", () => {
       const filePath = await ensureBridgeAgentFile("opencode-bridge", profile);
       const content = await fs.readFile(filePath, "utf8");
       expect(content).toContain("tools: []");
+      expect(content).toContain("excludeDefaultComponents: false");
       expect(content).toContain("opencode_");
-      expect(content).toContain("manage_task");
+      expect(content).not.toContain("You are operating inside OpenCode");
+      expect(content).not.toContain("NEVER call Antigravity");
+
+      await ensureBridgeAgentFile("opencode-bridge", profile, { excludeDefaultComponents: true });
+      const stripped = await fs.readFile(filePath, "utf8");
+      expect(stripped).toContain("excludeDefaultComponents: true");
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

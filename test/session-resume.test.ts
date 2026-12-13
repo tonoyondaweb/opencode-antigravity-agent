@@ -123,9 +123,9 @@ describe("SessionBindingStore", () => {
 });
 
 describe("SessionManager eviction and binding lifecycle", () => {
-  test("resolvePluginConfig defaults idleTimeoutMs to 15 min, maxResidentSessions to 6, and allows 0", () => {
+  test("resolvePluginConfig defaults idleTimeoutMs to 30 min, maxResidentSessions to 6, and allows 0", () => {
     const def = resolvePluginConfig({});
-    expect(def.idleTimeoutMs).toBe(15 * 60_000);
+    expect(def.idleTimeoutMs).toBe(30 * 60_000);
     expect(def.maxResidentSessions).toBe(6);
 
     const disabled = resolvePluginConfig({ idleTimeoutMs: 0, maxResidentSessions: 0 });

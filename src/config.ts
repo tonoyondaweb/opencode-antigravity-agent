@@ -3,6 +3,18 @@ import path from "node:path";
 
 export type AuthMode = "oauth-personal" | "gemini-api-key" | "agent-platform";
 
+export interface TitleModelConfig {
+  /**
+   * Antigravity provider ID (e.g. `"antigravity-agent"` or `"antigravity-agent:business"`).
+   * Defaults to the active profile's provider ID when configured as a bare model ID.
+   */
+  readonly providerID: string;
+  /** Antigravity model ID (e.g. `"gemini-3-flash"`). */
+  readonly id: string;
+  /** Optional thought level / effort variant (e.g. `"minimal"`, `"low"`). */
+  readonly effort?: string;
+}
+
 export interface ProfileConfig {
   /** Unique profile ID (e.g. "default", "personal", "work", "api-key"). */
   readonly id: string;
@@ -31,17 +43,34 @@ export interface ProfileConfig {
    * Defaults to `PluginConfig.allowCacheWarming` (`false`, strictly enforced disabled).
    */
   readonly allowCacheWarming?: boolean;
+  /**
+   * Optional per-profile Antigravity model (`"modelID"`, `"modelID#effort"`, or
+   * `"antigravity-agent[:profile]/modelID[#effort]"`) used for session title generation when
+   * OpenCode's `agents.title.model` is not set. Non-Antigravity providers are ignored, and
+   * failures fall back to the session's active Antigravity model automatically.
+   */
+  readonly titleModel?: string;
 }
 
 export interface PluginConfig {
   /** Path to the unmodified `agy` binary (defaults to `agy` on PATH or `~/.local/bin/agy`). */
   readonly agyPath: string;
-  /** Custom agent name passed to `agy acp --agent <name>` to strip built-in tools. */
+  /** Custom agent name passed to `agy acp --agent <name>` to route workspace tools through MCP. */
   readonly agentName: string;
+  /**
+   * Whether to set `excludeDefaultComponents: true` in the custom agent file.
+   * Defaults to `false` so Antigravity keeps its default prompt components while routing tools via MCP.
+   */
+  readonly excludeDefaultComponents: boolean;
+  /**
+   * Whether to pass `--process-per-session` and spawn an isolated `agy acp` subprocess per session.
+   * Defaults to `false` (multiplexes sessions on a single shared `agy acp` process per profile).
+   */
+  readonly processPerSession: boolean;
   /** Whether to disable telemetry on `agy acp` (`--disable-telemetry`). */
   readonly disableTelemetry: boolean;
   /**
-   * Idle timeout in ms before retiring an unused `agy acp` worker process (default: 15 min).
+   * Idle timeout in ms before retiring an unused `agy acp` worker process (default: 30 min).
    * Evicted sessions are persisted and reattached via `session/resume` on the next turn.
    * Set to 0 to disable time-based idle eviction.
    */
@@ -76,6 +105,13 @@ export interface PluginConfig {
    */
   readonly allowCacheWarming: boolean;
   /**
+   * Optional Antigravity model (`"modelID"`, `"modelID#effort"`, or
+   * `"antigravity-agent[:profile]/modelID[#effort]"`) used for session title generation when
+   * OpenCode's `agents.title.model` is unset (e.g. `"gemini-3-flash#minimal"`).
+   * Only Antigravity-provided models are accepted; falls back to the session's active model if unset or failing.
+   */
+  readonly titleModel?: string;
+  /**
    * Optional custom display labels keyed by Google account email (e.g. `{ "me@gmail.com": "Personal Ultra" }`).
    */
   readonly accountLabels: Readonly<Record<string, string>>;
@@ -104,9 +140,11 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
       ? raw.agentName.trim()
       : DEFAULT_AGENT_NAME;
 
+  const excludeDefaultComponents = raw?.excludeDefaultComponents === true;
+  const processPerSession = raw?.processPerSession === true;
   const disableTelemetry = raw?.disableTelemetry === true;
   const idleTimeoutMs =
-    typeof raw?.idleTimeoutMs === "number" && raw.idleTimeoutMs >= 0 ? raw.idleTimeoutMs : 15 * 60_000;
+    typeof raw?.idleTimeoutMs === "number" && raw.idleTimeoutMs >= 0 ? raw.idleTimeoutMs : 30 * 60_000;
   const maxResidentSessions =
     typeof raw?.maxResidentSessions === "number" && raw.maxResidentSessions >= 0
       ? Math.floor(raw.maxResidentSessions)
@@ -118,12 +156,13 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
   const maxMcpToolOutputChars =
     typeof raw?.maxMcpToolOutputChars === "number" && raw.maxMcpToolOutputChars >= 0
       ? raw.maxMcpToolOutputChars
-      : 8_000;
+      : 9_600;
   const toolCallBatchMs =
     typeof raw?.toolCallBatchMs === "number" && raw.toolCallBatchMs >= 0
       ? raw.toolCallBatchMs
       : 20;
   const allowCacheWarming = raw?.allowCacheWarming === true;
+  const titleModel = asNonEmptyString(raw?.titleModel);
 
   const rawProfiles = Array.isArray(raw?.profiles) ? raw.profiles : undefined;
   const profiles: ProfileConfig[] = rawProfiles
@@ -148,6 +187,7 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
             gcpProject: typeof p.gcpProject === "string" ? p.gcpProject : undefined,
             gcpLocation: typeof p.gcpLocation === "string" ? p.gcpLocation : undefined,
             ...(typeof p.allowCacheWarming === "boolean" ? { allowCacheWarming: p.allowCacheWarming } : {}),
+            ...(asNonEmptyString(p.titleModel) ? { titleModel: asNonEmptyString(p.titleModel) } : {}),
           };
         })
     : [
@@ -171,6 +211,8 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
   return {
     agyPath,
     agentName,
+    excludeDefaultComponents,
+    processPerSession,
     disableTelemetry,
     idleTimeoutMs,
     maxResidentSessions,
@@ -178,6 +220,7 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
     maxMcpToolOutputChars,
     toolCallBatchMs,
     allowCacheWarming,
+    ...(titleModel ? { titleModel } : {}),
     accountLabels,
     profiles: profiles.length > 0 ? profiles : [{ id: "default", name: "Antigravity", authMode: "oauth-personal" }],
   };
@@ -185,6 +228,57 @@ export function resolvePluginConfig(raw?: Readonly<Record<string, unknown>>): Pl
 
 export function isCacheWarmingAllowed(config: PluginConfig, profile: ProfileConfig): boolean {
   return profile.allowCacheWarming ?? config.allowCacheWarming;
+}
+
+/** Returns true when `providerID` belongs to this Antigravity plugin (`"antigravity-agent"` or `"antigravity-agent:<profile>"`). */
+export function isAntigravityProviderId(providerID: string): boolean {
+  return (
+    providerID === PROVIDER_ID ||
+    (providerID.startsWith(`${PROVIDER_ID}:`) && providerID.length > PROVIDER_ID.length + 1)
+  );
+}
+
+/**
+ * Parses an Antigravity-only title model reference:
+ * - Bare model ID: `"gemini-3-flash"` or `"gemini-3-flash#minimal"` (uses `defaultProviderID`)
+ * - Provider-qualified Antigravity ref: `"antigravity-agent/gemini-3-flash"` or
+ *   `"antigravity-agent:business/gemini-3-flash#low"`
+ *
+ * Non-Antigravity provider IDs and malformed strings return `undefined`.
+ */
+export function parseAntigravityTitleModel(
+  raw?: string,
+  defaultProviderID: string = PROVIDER_ID,
+): TitleModelConfig | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+
+  let providerID = defaultProviderID;
+  let rest = trimmed;
+
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx >= 0) {
+    if (slashIdx === 0 || slashIdx >= trimmed.length - 1) return undefined;
+    providerID = trimmed.slice(0, slashIdx).trim();
+    rest = trimmed.slice(slashIdx + 1).trim();
+    if (!rest || rest.includes("/")) return undefined;
+  }
+
+  if (!isAntigravityProviderId(providerID)) return undefined;
+
+  const hashIdx = rest.indexOf("#");
+  if (hashIdx >= 0) {
+    const id = rest.slice(0, hashIdx).trim();
+    const effort = rest.slice(hashIdx + 1).trim();
+    if (!id) return undefined;
+    return effort ? { providerID, id, effort } : { providerID, id };
+  }
+
+  return { providerID, id: rest };
+}
+
+export function resolveTitleModel(config: PluginConfig, profile: ProfileConfig): TitleModelConfig | undefined {
+  return parseAntigravityTitleModel(profile.titleModel ?? config.titleModel, profileProviderId(profile));
 }
 
 export function profileProviderId(profile: ProfileConfig): string {
@@ -213,6 +307,8 @@ export function hasExplicitProfileConfig(profile: ProfileConfig): boolean {
 export interface ProviderRuntimeOverrides {
   readonly agyPath?: string;
   readonly agentName?: string;
+  readonly excludeDefaultComponents?: boolean;
+  readonly processPerSession?: boolean;
   readonly disableTelemetry?: boolean;
   readonly authMode?: AuthMode;
   readonly geminiDir?: string;
@@ -220,6 +316,7 @@ export interface ProviderRuntimeOverrides {
   readonly geminiApiKey?: string;
   readonly gcpProject?: string;
   readonly gcpLocation?: string;
+  readonly titleModel?: string;
   readonly rpcTimeoutMs?: number;
   readonly env?: Readonly<Record<string, string>>;
 }
@@ -244,6 +341,10 @@ export function extractProviderRuntimeOverrides(
 
   const agyPathRaw = asNonEmptyString(merged.agyPath);
   const agentName = asNonEmptyString(merged.agentName);
+  const excludeDefaultComponents =
+    typeof merged.excludeDefaultComponents === "boolean" ? merged.excludeDefaultComponents : undefined;
+  const processPerSession =
+    typeof merged.processPerSession === "boolean" ? merged.processPerSession : undefined;
   const disableTelemetry = typeof merged.disableTelemetry === "boolean" ? merged.disableTelemetry : undefined;
   const rawAuthMode = merged.authMode;
   const authMode: AuthMode | undefined =
@@ -256,6 +357,7 @@ export function extractProviderRuntimeOverrides(
   const geminiApiKey = asNonEmptyString(merged.geminiApiKey) ?? asNonEmptyString(merged.apiKey);
   const gcpProject = asNonEmptyString(merged.gcpProject) ?? asNonEmptyString(merged.project);
   const gcpLocation = asNonEmptyString(merged.gcpLocation) ?? asNonEmptyString(merged.location);
+  const titleModel = asNonEmptyString(merged.titleModel);
 
   const timeoutCandidate = merged.rpcTimeoutMs ?? merged.timeout;
   const rpcTimeoutMs =
@@ -276,6 +378,8 @@ export function extractProviderRuntimeOverrides(
   const result: ProviderRuntimeOverrides = {
     ...(agyPathRaw ? { agyPath: expandHome(agyPathRaw) } : {}),
     ...(agentName ? { agentName } : {}),
+    ...(excludeDefaultComponents !== undefined ? { excludeDefaultComponents } : {}),
+    ...(processPerSession !== undefined ? { processPerSession } : {}),
     ...(disableTelemetry !== undefined ? { disableTelemetry } : {}),
     ...(authMode ? { authMode } : {}),
     ...(geminiDirRaw ? { geminiDir: expandHome(geminiDirRaw) } : {}),
@@ -283,6 +387,7 @@ export function extractProviderRuntimeOverrides(
     ...(geminiApiKey ? { geminiApiKey } : {}),
     ...(gcpProject ? { gcpProject } : {}),
     ...(gcpLocation ? { gcpLocation } : {}),
+    ...(titleModel ? { titleModel } : {}),
     ...(rpcTimeoutMs !== undefined ? { rpcTimeoutMs } : {}),
     ...(env ? { env } : {}),
   };
@@ -308,6 +413,10 @@ export function applyRuntimeOverrides(
     ...config,
     ...(overrides.agyPath ? { agyPath: overrides.agyPath } : {}),
     ...(overrides.agentName ? { agentName: overrides.agentName } : {}),
+    ...(overrides.excludeDefaultComponents !== undefined
+      ? { excludeDefaultComponents: overrides.excludeDefaultComponents }
+      : {}),
+    ...(overrides.processPerSession !== undefined ? { processPerSession: overrides.processPerSession } : {}),
     ...(overrides.disableTelemetry !== undefined ? { disableTelemetry: overrides.disableTelemetry } : {}),
   };
 

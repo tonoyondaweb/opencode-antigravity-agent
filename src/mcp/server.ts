@@ -1,12 +1,9 @@
-import crypto from "node:crypto";
-import fs from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import os from "node:os";
-import path from "node:path";
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider";
 import { findOriginalTool, toMcpToolName } from "./names.js";
-import type { McpToolCallResult, McpToolContent, PendingTools } from "./pending.js";
+import { DEFAULT_MAX_OUTPUT_CHARS, guardToolResultSize } from "./output-guard.js";
+import type { PendingTools } from "./pending.js";
 
 interface McpToolDef {
   readonly name: string;
@@ -16,46 +13,17 @@ interface McpToolDef {
 
 export interface OpenCodeMcpServerOptions {
   /**
-   * Maximum characters for a single MCP text content block before saving overflow
-   * to a local temp file with a head preview. Set to 0 to disable.
+   * Maximum total UTF-8 bytes across MCP text content blocks before applying lossless
+   * compaction / per-field head+tail budgeting and saving overflow to a local temp file.
+   * Set to 0 to disable.
    */
   readonly maxOutputChars?: number;
-}
-
-const DEFAULT_MAX_OUTPUT_CHARS = 8_000;
-const OUTPUT_DIR = path.join(os.tmpdir(), "opencode", "antigravity-output");
-
-async function guardToolResultSize(result: McpToolCallResult, maxOutputChars: number): Promise<McpToolCallResult> {
-  if (maxOutputChars <= 0) return result;
-
-  let changed = false;
-  const content: McpToolContent[] = [];
-
-  for (const item of result.content) {
-    if (item.type !== "text" || item.text.length <= maxOutputChars) {
-      content.push(item);
-      continue;
-    }
-
-    changed = true;
-    const headLen = Math.max(512, maxOutputChars - 300);
-    let savedNote = "";
-    try {
-      await fs.mkdir(OUTPUT_DIR, { recursive: true });
-      const filePath = path.join(OUTPUT_DIR, `tool-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.txt`);
-      await fs.writeFile(filePath, item.text, "utf8");
-      savedNote = ` Full output saved to: ${filePath}`;
-    } catch {
-      // If writing temp file fails, still return the bounded preview.
-    }
-
-    content.push({
-      type: "text",
-      text: `${item.text.slice(0, headLen)}\n\n[Output truncated at ${maxOutputChars} chars (total ${item.text.length} chars).${savedNote}]`,
-    });
-  }
-
-  return changed ? { ...result, content } : result;
+  /**
+   * Optional preferred loopback port to bind on `127.0.0.1` (used on `session/resume`
+   * so `agy acp` receives the exact same MCP endpoint URL and preserves server-side KV cache).
+   * Falls back cleanly to an ephemeral port (`0`) if the preferred port is unavailable.
+   */
+  readonly preferredPort?: number;
 }
 
 /**
@@ -75,6 +43,7 @@ export class OpenCodeMcpServer {
   private readonly sseClients = new Set<http.ServerResponse>();
   private readonly maxOutputChars: number;
   private activeTools: readonly LanguageModelV3FunctionTool[] = [];
+  private boundPort = 0;
   private url = "";
 
   private constructor(
@@ -94,15 +63,47 @@ export class OpenCodeMcpServer {
   ): Promise<OpenCodeMcpServer> {
     const instance = new OpenCodeMcpServer(pending, options);
     instance.updateTools(initialTools);
-    await new Promise<void>((resolve, reject) => {
-      instance.server.once("error", reject);
-      instance.server.listen(0, "127.0.0.1", () => {
-        const addr = instance.server.address() as AddressInfo;
-        instance.url = `http://127.0.0.1:${addr.port}/mcp`;
-        resolve();
+    const listenOn = (port: number) =>
+      new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          instance.server.off("listening", onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          instance.server.off("error", onError);
+          const addr = instance.server.address() as AddressInfo;
+          instance.boundPort = addr.port;
+          instance.url = `http://127.0.0.1:${addr.port}/mcp`;
+          resolve();
+        };
+        instance.server.once("error", onError);
+        instance.server.once("listening", onListening);
+        instance.server.listen(port, "127.0.0.1");
       });
-    });
+
+    const preferred =
+      typeof options?.preferredPort === "number" &&
+      Number.isInteger(options.preferredPort) &&
+      options.preferredPort > 0 &&
+      options.preferredPort <= 65_535
+        ? options.preferredPort
+        : 0;
+
+    if (preferred > 0) {
+      try {
+        await listenOn(preferred);
+      } catch {
+        await listenOn(0);
+      }
+    } else {
+      await listenOn(0);
+    }
+
     return instance;
+  }
+
+  get port(): number {
+    return this.boundPort;
   }
 
   get endpointUrl(): string {
