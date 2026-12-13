@@ -21,7 +21,7 @@ import {
   SESSION_ID_HEADER,
 } from "./request-kind.js";
 
-export interface AntigravityLanguageModelOptions {
+interface AntigravityLanguageModelOptions {
   /** Optional Antigravity model override used for `kind === "title"` requests. */
   readonly titleModel?: TitleModelConfig;
   /** Optional lookup for routing `titleModel` to another Antigravity profile's `SessionManager`. */

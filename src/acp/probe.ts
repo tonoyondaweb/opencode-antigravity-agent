@@ -13,7 +13,7 @@ export interface ProbedModel {
   readonly contextWindow: number;
 }
 
-export interface ProbeResult {
+interface ProbeResult {
   readonly models: readonly ProbedModel[];
   readonly email?: string;
   readonly tier?: {
@@ -28,7 +28,7 @@ const EMAIL_RE = /\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/;
 const ORCHESTRATOR_MODEL_RE = /orchestrator/i;
 const CANONICAL_EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
-export function isOrchestratorModelId(modelId: string): boolean {
+function isOrchestratorModelId(modelId: string): boolean {
   return ORCHESTRATOR_MODEL_RE.test(modelId);
 }
 

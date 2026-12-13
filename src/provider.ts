@@ -18,24 +18,24 @@ import {
 
 type PluginContext = Plugin.Context;
 
-export const DEFAULT_CATALOG_REFRESH_TTL_MS = 60 * 60_000;
+const DEFAULT_CATALOG_REFRESH_TTL_MS = 60 * 60_000;
 /**
  * Baseline release timestamp (2026-01-01 UTC) used when a newly released Antigravity model
  * is not yet listed in models.dev, preventing `released: 0` (1970) from sorting it to the bottom.
  */
-export const DEFAULT_MODEL_RELEASED_MS = Date.UTC(2026, 0, 1);
+const DEFAULT_MODEL_RELEASED_MS = Date.UTC(2026, 0, 1);
 /**
  * KV prompt-cache TTL advertised on Antigravity providers and models.
  * Aligned with the 30m local session idle timeout (`idleTimeoutMs`) and empirical Antigravity
  * warm-cache measurements past 30m (idle compaction at 0.85x fires at 25m 30s on a live session).
  */
-export const DEFAULT_CACHE_TTL = "30m" as const;
+const DEFAULT_CACHE_TTL = "30m" as const;
 /** Standard per-turn output token limits when a model is not yet listed in canonical models.dev catalogs. */
-export const DEFAULT_OUTPUT_LIMIT_CLAUDE = 64_000;
-export const DEFAULT_OUTPUT_LIMIT_GEMINI = 65_536;
-export const DEFAULT_OUTPUT_LIMIT_FALLBACK = 65_536;
+const DEFAULT_OUTPUT_LIMIT_CLAUDE = 64_000;
+const DEFAULT_OUTPUT_LIMIT_GEMINI = 65_536;
+const DEFAULT_OUTPUT_LIMIT_FALLBACK = 65_536;
 
-export interface RegisterProfileProviderOptions {
+interface RegisterProfileProviderOptions {
   /** Minimum age (ms) of a warm cached model catalog before triggering a background refresh probe. */
   readonly catalogRefreshTtlMs?: number;
   /** Optional probe override for testing. */
@@ -116,7 +116,7 @@ function toJsonCatalog(models: readonly ProbedModel[], updatedAt: number) {
  * Derives a consistent OpenCode model `family` identifier when a model is not yet listed
  * in canonical models.dev catalogs.
  */
-export function inferModelFamily(modelId: string): string | undefined {
+function inferModelFamily(modelId: string): string | undefined {
   const id = modelId.toLowerCase().replace(/^models\//, "").replace(/^anthropic\./, "");
   if (id.startsWith("claude-opus")) return "claude-opus";
   if (id.startsWith("claude-sonnet")) return "claude-sonnet";
@@ -156,7 +156,7 @@ function lookupReferenceModel(
  * Derives a realistic output token limit from canonical models.dev metadata or model family
  * defaults so OpenCode's compaction budget and output clamping never see `limit.output = 0`.
  */
-export function inferModelOutputLimit(
+function inferModelOutputLimit(
   modelId: string,
   family: string | undefined,
   effectiveContext: number,
@@ -180,7 +180,7 @@ export function inferModelOutputLimit(
  * Derives `limit.input` from canonical models.dev metadata while never exceeding the
  * headroom-adjusted `effectiveContext` ceiling.
  */
-export function inferModelInputLimit(
+function inferModelInputLimit(
   effectiveContext: number,
   refLimit?: ReferenceModelLimit,
 ): number {
@@ -308,7 +308,7 @@ async function probeWithTimeout(
   }
 }
 
-export interface ProfileProviderHandle {
+interface ProfileProviderHandle {
   readonly refresh: () => Promise<void>;
   /**
    * Re-asserts `settings.cache.warming = false` on this profile's provider and models whenever

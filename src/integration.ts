@@ -16,17 +16,17 @@ import {
 
 type PluginContext = Plugin.Context;
 
-export const METHOD_OAUTH_GOOGLE = "agy-oauth-google";
-export const METHOD_EXTERNAL_VERTEX = "agy-vertex";
-export const METHOD_CONFIGURED_PROFILE = "agy-configured";
+const METHOD_OAUTH_GOOGLE = "agy-oauth-google";
+const METHOD_EXTERNAL_VERTEX = "agy-vertex";
+const METHOD_CONFIGURED_PROFILE = "agy-configured";
 
-export const ENV_API_KEY_NAMES = [
+const ENV_API_KEY_NAMES = [
   "GEMINI_API_KEY",
   "GOOGLE_GENERATIVE_AI_API_KEY",
   "GOOGLE_API_KEY",
 ] as const;
 
-export const VERTEX_LOCATION_OPTIONS = [
+const VERTEX_LOCATION_OPTIONS = [
   { value: "global", label: "global", description: "Multi-region global endpoint (recommended)" },
   { value: "us", label: "us", description: "United States multi-region" },
   { value: "eu", label: "eu", description: "European Union multi-region" },
@@ -36,7 +36,7 @@ export const VERTEX_LOCATION_OPTIONS = [
   { value: "asia-southeast1", label: "asia-southeast1", description: "Singapore" },
 ] as const;
 
-export interface ConnectionNeedsAuthStatus {
+interface ConnectionNeedsAuthStatus {
   readonly status: "needs_auth";
   readonly message: string;
   readonly url?: string;

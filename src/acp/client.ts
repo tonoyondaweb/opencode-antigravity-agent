@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import type { PluginConfig, ProfileConfig } from "../config.js";
 import type {
@@ -12,7 +12,7 @@ import type {
   JsonRpcResponse,
 } from "./types.js";
 
-export interface AgyAcpClientOptions {
+interface AgyAcpClientOptions {
   readonly config: PluginConfig;
   readonly profile: ProfileConfig;
   readonly cwd: string;
@@ -335,20 +335,25 @@ export class AgyAcpClient {
     } catch {
       // Ignore if stdin is already closed.
     }
-    try {
-      this.proc.kill("SIGTERM");
-    } catch {
-      return;
-    }
-    const killTimer = setTimeout(() => {
-      if (this.proc.exitCode === null && !this.proc.killed) {
-        try {
-          this.proc.kill("SIGKILL");
-        } catch {
-          // Process already exited.
-        }
-      }
-    }, 2_000);
-    killTimer.unref();
+    killChildProcess(this.proc, 2_000);
   }
+}
+
+/** Sends SIGTERM to a child process and escalates to SIGKILL after `killTimeoutMs` if still alive. */
+export function killChildProcess(proc: ChildProcess, killTimeoutMs = 2_000): void {
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    return;
+  }
+  const killTimer = setTimeout(() => {
+    if (proc.exitCode === null && !proc.killed) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+    }
+  }, killTimeoutMs);
+  killTimer.unref();
 }

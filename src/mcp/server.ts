@@ -10,8 +10,8 @@ import type { PendingTools } from "./pending.js";
  * Covers all OpenCode Code Mode tools (~7.4 KB across 5 tools) and standard built-in toolsets
  * while preventing oversized third-party MCP catalogs from tripping Antigravity's customization budget.
  */
-export const DEFAULT_MAX_EAGER_TOOLS = 20;
-export const DEFAULT_MAX_EAGER_SCHEMA_BYTES = 24_000;
+const DEFAULT_MAX_EAGER_TOOLS = 20;
+const DEFAULT_MAX_EAGER_SCHEMA_BYTES = 24_000;
 
 interface McpToolDef {
   readonly name: string;
@@ -20,7 +20,7 @@ interface McpToolDef {
   readonly _meta?: Readonly<Record<string, unknown>>;
 }
 
-export interface OpenCodeMcpServerOptions {
+interface OpenCodeMcpServerOptions {
   /**
    * Maximum total UTF-8 bytes across MCP text content blocks before applying lossless
    * compaction / per-field head+tail budgeting and saving overflow to a local temp file.

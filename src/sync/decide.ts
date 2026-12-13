@@ -1,7 +1,7 @@
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { fingerprintPrompt, fingerprintSystemPrompt, type PromptGroup } from "./fingerprint.js";
 
-export interface TurnCheckpoint {
+interface TurnCheckpoint {
   /** Total matched prompt groups through (and including) the assistant turn at `messageId`. */
   readonly groupCount: number;
   /** Step-keyed ACP `messageId` (e.g. `"step-1"`) valid for `_meta.jetbrains.air.fork`. */
@@ -26,7 +26,7 @@ export interface SessionHistoryRecord {
   readonly pendingCheckpoint?: TurnCheckpoint;
 }
 
-export type SyncAction =
+type SyncAction =
   | { readonly kind: "fresh"; readonly start: number }
   | { readonly kind: "continue"; readonly start: number; readonly systemChanged?: boolean }
   | { readonly kind: "catch-up"; readonly start: number; readonly systemChanged?: boolean }

@@ -29,7 +29,7 @@ export interface SessionBindingStore {
   clearProfile(profileId: string): Promise<void>;
 }
 
-export interface PluginStorageLike {
+interface PluginStorageLike {
   get(key: string): Promise<unknown>;
   set(key: string, value: unknown): Promise<void>;
   delete?(key: string): Promise<void>;

@@ -131,8 +131,8 @@ export interface PluginConfig {
   readonly profiles: readonly ProfileConfig[];
 }
 
-export const DEFAULT_AGENT_NAME = "opencode-bridge";
-export const PROVIDER_ID = "antigravity-agent";
+const DEFAULT_AGENT_NAME = "opencode-bridge";
+const PROVIDER_ID = "antigravity-agent";
 export const PROVIDER_PACKAGE = "@opencode/antigravity-agent";
 
 function expandHome(input: string): string {
@@ -247,7 +247,7 @@ export function isCacheWarmingAllowed(config: PluginConfig, profile: ProfileConf
 }
 
 /** Returns true when `providerID` belongs to this Antigravity plugin (`"antigravity-agent"` or `"antigravity-agent:<profile>"`). */
-export function isAntigravityProviderId(providerID: string): boolean {
+function isAntigravityProviderId(providerID: string): boolean {
   return (
     providerID === PROVIDER_ID ||
     (providerID.startsWith(`${PROVIDER_ID}:`) && providerID.length > PROVIDER_ID.length + 1)
@@ -343,6 +343,18 @@ function asNonEmptyString(val: unknown): string | undefined {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
 }
 
+function asBoolean(val: unknown): boolean | undefined {
+  return typeof val === "boolean" ? val : undefined;
+}
+
+function stripUndefined<T extends Record<string, unknown>>(obj: T): Partial<T> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out as Partial<T>;
+}
+
 /**
  * Extracts standard `providers.<id>` overrides passed by OpenCode in `aisdk.hook("sdk")`
  * (`event.options`, including nested `settings`).
@@ -351,70 +363,48 @@ export function extractProviderRuntimeOverrides(
   options?: Readonly<Record<string, unknown>>,
 ): ProviderRuntimeOverrides | undefined {
   if (!options || typeof options !== "object") return undefined;
-  const nestedSettings =
+  const nested =
     options.settings && typeof options.settings === "object" && !Array.isArray(options.settings)
       ? (options.settings as Record<string, unknown>)
       : undefined;
-  const merged: Record<string, unknown> = { ...(nestedSettings ?? {}), ...options };
+  const m: Record<string, unknown> = { ...(nested ?? {}), ...options };
 
-  const agyPathRaw = asNonEmptyString(merged.agyPath);
-  const agentName = asNonEmptyString(merged.agentName);
-  const excludeDefaultComponents =
-    typeof merged.excludeDefaultComponents === "boolean" ? merged.excludeDefaultComponents : undefined;
-  const eagerMcpTools =
-    typeof merged.eagerMcpTools === "boolean" ? merged.eagerMcpTools : undefined;
-  const includeOrchestratorModels =
-    typeof merged.includeOrchestratorModels === "boolean" ? merged.includeOrchestratorModels : undefined;
-  const processPerSession =
-    typeof merged.processPerSession === "boolean" ? merged.processPerSession : undefined;
-  const disableTelemetry = typeof merged.disableTelemetry === "boolean" ? merged.disableTelemetry : undefined;
-  const rawAuthMode = merged.authMode;
+  const agyPathRaw = asNonEmptyString(m.agyPath);
+  const geminiDirRaw = asNonEmptyString(m.geminiDir) ?? asNonEmptyString(m.configDir);
   const authMode: AuthMode | undefined =
-    rawAuthMode === "oauth-personal" || rawAuthMode === "gemini-api-key" || rawAuthMode === "agent-platform"
-      ? rawAuthMode
+    m.authMode === "oauth-personal" || m.authMode === "gemini-api-key" || m.authMode === "agent-platform"
+      ? m.authMode
       : undefined;
-
-  const geminiDirRaw = asNonEmptyString(merged.geminiDir) ?? asNonEmptyString(merged.configDir);
-  const appDataDir = asNonEmptyString(merged.appDataDir);
-  const geminiApiKey = asNonEmptyString(merged.geminiApiKey) ?? asNonEmptyString(merged.apiKey);
-  const gcpProject = asNonEmptyString(merged.gcpProject) ?? asNonEmptyString(merged.project);
-  const gcpLocation = asNonEmptyString(merged.gcpLocation) ?? asNonEmptyString(merged.location);
-  const titleModel = asNonEmptyString(merged.titleModel);
-
-  const timeoutCandidate = merged.rpcTimeoutMs ?? merged.timeout;
+  const timeoutCandidate = m.rpcTimeoutMs ?? m.timeout;
   const rpcTimeoutMs =
     typeof timeoutCandidate === "number" && Number.isFinite(timeoutCandidate) && timeoutCandidate > 0
       ? Math.round(timeoutCandidate)
       : undefined;
+  const envEntries =
+    m.env && typeof m.env === "object" && !Array.isArray(m.env)
+      ? Object.entries(m.env as Record<string, unknown>).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string",
+        )
+      : [];
 
-  let env: Record<string, string> | undefined;
-  if (merged.env && typeof merged.env === "object" && !Array.isArray(merged.env)) {
-    const entries = Object.entries(merged.env as Record<string, unknown>).filter(
-      (entry): entry is [string, string] => typeof entry[1] === "string",
-    );
-    if (entries.length > 0) {
-      env = Object.fromEntries(entries);
-    }
-  }
-
-  const result: ProviderRuntimeOverrides = {
-    ...(agyPathRaw ? { agyPath: expandHome(agyPathRaw) } : {}),
-    ...(agentName ? { agentName } : {}),
-    ...(excludeDefaultComponents !== undefined ? { excludeDefaultComponents } : {}),
-    ...(eagerMcpTools !== undefined ? { eagerMcpTools } : {}),
-    ...(includeOrchestratorModels !== undefined ? { includeOrchestratorModels } : {}),
-    ...(processPerSession !== undefined ? { processPerSession } : {}),
-    ...(disableTelemetry !== undefined ? { disableTelemetry } : {}),
-    ...(authMode ? { authMode } : {}),
-    ...(geminiDirRaw ? { geminiDir: expandHome(geminiDirRaw) } : {}),
-    ...(appDataDir ? { appDataDir } : {}),
-    ...(geminiApiKey ? { geminiApiKey } : {}),
-    ...(gcpProject ? { gcpProject } : {}),
-    ...(gcpLocation ? { gcpLocation } : {}),
-    ...(titleModel ? { titleModel } : {}),
-    ...(rpcTimeoutMs !== undefined ? { rpcTimeoutMs } : {}),
-    ...(env ? { env } : {}),
-  };
+  const result = stripUndefined<Record<string, unknown>>({
+    agyPath: agyPathRaw ? expandHome(agyPathRaw) : undefined,
+    agentName: asNonEmptyString(m.agentName),
+    excludeDefaultComponents: asBoolean(m.excludeDefaultComponents),
+    eagerMcpTools: asBoolean(m.eagerMcpTools),
+    includeOrchestratorModels: asBoolean(m.includeOrchestratorModels),
+    processPerSession: asBoolean(m.processPerSession),
+    disableTelemetry: asBoolean(m.disableTelemetry),
+    authMode,
+    geminiDir: geminiDirRaw ? expandHome(geminiDirRaw) : undefined,
+    appDataDir: asNonEmptyString(m.appDataDir),
+    geminiApiKey: asNonEmptyString(m.geminiApiKey) ?? asNonEmptyString(m.apiKey),
+    gcpProject: asNonEmptyString(m.gcpProject) ?? asNonEmptyString(m.project),
+    gcpLocation: asNonEmptyString(m.gcpLocation) ?? asNonEmptyString(m.location),
+    titleModel: asNonEmptyString(m.titleModel),
+    rpcTimeoutMs,
+    env: envEntries.length > 0 ? Object.fromEntries(envEntries) : undefined,
+  }) as ProviderRuntimeOverrides;
 
   return Object.keys(result).length > 0 ? result : undefined;
 }
@@ -429,47 +419,36 @@ export function applyRuntimeOverrides(
   readonly rpcTimeoutMs?: number;
   readonly extraEnv?: Readonly<Record<string, string>>;
 } {
-  if (!overrides) {
-    return { config, profile };
-  }
+  if (!overrides) return { config, profile };
 
   const nextConfig: PluginConfig = {
     ...config,
-    ...(overrides.agyPath ? { agyPath: overrides.agyPath } : {}),
-    ...(overrides.agentName ? { agentName: overrides.agentName } : {}),
-    ...(overrides.excludeDefaultComponents !== undefined
-      ? { excludeDefaultComponents: overrides.excludeDefaultComponents }
-      : {}),
-    ...(overrides.eagerMcpTools !== undefined ? { eagerMcpTools: overrides.eagerMcpTools } : {}),
-    ...(overrides.includeOrchestratorModels !== undefined
-      ? { includeOrchestratorModels: overrides.includeOrchestratorModels }
-      : {}),
-    ...(overrides.processPerSession !== undefined ? { processPerSession: overrides.processPerSession } : {}),
-    ...(overrides.disableTelemetry !== undefined ? { disableTelemetry: overrides.disableTelemetry } : {}),
+    ...stripUndefined({
+      agyPath: overrides.agyPath,
+      agentName: overrides.agentName,
+      excludeDefaultComponents: overrides.excludeDefaultComponents,
+      eagerMcpTools: overrides.eagerMcpTools,
+      includeOrchestratorModels: overrides.includeOrchestratorModels,
+      processPerSession: overrides.processPerSession,
+      disableTelemetry: overrides.disableTelemetry,
+    }),
   };
 
-  const inferredAuthMode: AuthMode =
+  const authMode: AuthMode =
     overrides.authMode ??
-    (overrides.geminiApiKey
-      ? "gemini-api-key"
-      : overrides.gcpProject
-        ? "agent-platform"
-        : profile.authMode);
+    (overrides.geminiApiKey ? "gemini-api-key" : overrides.gcpProject ? "agent-platform" : profile.authMode);
 
   const nextProfile: ProfileConfig = {
     ...profile,
-    authMode: inferredAuthMode,
-    ...(overrides.geminiDir ? { geminiDir: overrides.geminiDir } : {}),
-    ...(overrides.appDataDir ? { appDataDir: overrides.appDataDir } : {}),
-    ...(overrides.geminiApiKey ? { geminiApiKey: overrides.geminiApiKey } : {}),
-    ...(overrides.gcpProject ? { gcpProject: overrides.gcpProject } : {}),
-    ...(overrides.gcpLocation ? { gcpLocation: overrides.gcpLocation } : {}),
+    authMode,
+    ...stripUndefined({
+      geminiDir: overrides.geminiDir,
+      appDataDir: overrides.appDataDir,
+      geminiApiKey: overrides.geminiApiKey,
+      gcpProject: overrides.gcpProject,
+      gcpLocation: overrides.gcpLocation,
+    }),
   };
 
-  return {
-    config: nextConfig,
-    profile: nextProfile,
-    rpcTimeoutMs: overrides.rpcTimeoutMs,
-    extraEnv: overrides.env,
-  };
+  return { config: nextConfig, profile: nextProfile, rpcTimeoutMs: overrides.rpcTimeoutMs, extraEnv: overrides.env };
 }

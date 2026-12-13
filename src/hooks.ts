@@ -45,7 +45,7 @@ function shouldDisableRetry(error: unknown): boolean {
   return /(quota|rate limit|not logged in|not authenticated|authentication required|authentication failed|unauthorized|forbidden|aborted|cancelled)/i.test(msg);
 }
 
-export interface RegisterProfileHooksOptions {
+interface RegisterProfileHooksOptions {
   /** Whether OpenCode cache warming is permitted for this profile (defaults to `false`). */
   readonly allowCacheWarming?: boolean;
   /**

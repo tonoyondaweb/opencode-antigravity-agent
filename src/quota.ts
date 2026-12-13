@@ -14,7 +14,7 @@ import {
 
 type PluginContext = Plugin.Context;
 
-export const QUOTA_CACHE_TTL_MS = 60_000;
+const QUOTA_CACHE_TTL_MS = 60_000;
 const POST_TURN_MIN_AGE_MS = 30_000;
 const PREWARM_DELAY_MS = 1_200;
 
@@ -22,7 +22,7 @@ function quotaStorageKey(profile: ProfileConfig): string {
   return `quota:${profile.id}:${quotaAccountScope(profile)}`;
 }
 
-export interface QuotaServiceOptions {
+interface QuotaServiceOptions {
   readonly fetchQuota?: (config: PluginConfig, profile: ProfileConfig) => Promise<ProfileQuotaSnapshot>;
   readonly now?: () => number;
   readonly ttlMs?: number;

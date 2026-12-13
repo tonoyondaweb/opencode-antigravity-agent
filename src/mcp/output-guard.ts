@@ -9,7 +9,7 @@ import type { McpToolCallResult, McpToolContent } from "./pending.js";
  * Kept safely below `agy acp`'s empirically verified ~10 KB (10,000–10,240 B) silent offload cutoff.
  */
 export const DEFAULT_MAX_OUTPUT_CHARS = 9_600;
-export const OUTPUT_DIR = path.join(os.tmpdir(), "opencode", "antigravity-output");
+const OUTPUT_DIR = path.join(os.tmpdir(), "opencode", "antigravity-output");
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const LEADING_HEADER_RE = /^(?:[A-Za-z][A-Za-z0-9 _-]{0,30}:[^\n]{0,120}\n){1,3}/;
@@ -28,7 +28,7 @@ function isLowSurrogate(code: number): boolean {
  * Slices a UTF-8 byte-bounded prefix without splitting surrogate pairs or multibyte code points.
  * When `snapToNewline` is true, prefers ending on a newline within the last 25% of the slice.
  */
-export function sliceUtf8Prefix(text: string, maxBytes: number, snapToNewline = false): string {
+function sliceUtf8Prefix(text: string, maxBytes: number, snapToNewline = false): string {
   if (maxBytes <= 0 || text.length === 0) return "";
   if (utf8Bytes(text) <= maxBytes) return text;
 
@@ -67,7 +67,7 @@ export function sliceUtf8Prefix(text: string, maxBytes: number, snapToNewline = 
  * Slices a UTF-8 byte-bounded suffix without splitting surrogate pairs or multibyte code points.
  * When `snapToNewline` is true, prefers starting right after a newline within the first 25% of the slice.
  */
-export function sliceUtf8Suffix(text: string, maxBytes: number, snapToNewline = false): string {
+function sliceUtf8Suffix(text: string, maxBytes: number, snapToNewline = false): string {
   if (maxBytes <= 0 || text.length === 0) return "";
   if (utf8Bytes(text) <= maxBytes) return text;
 
@@ -419,7 +419,7 @@ function formatTextBlock(
   return { text: headTailSlice(cleaned, budgetBytes, headRatio), truncated: true };
 }
 
-export interface GuardToolResultOptions {
+interface GuardToolResultOptions {
   /** Override temp directory for overflow files (used in tests). */
   readonly outputDir?: string;
 }

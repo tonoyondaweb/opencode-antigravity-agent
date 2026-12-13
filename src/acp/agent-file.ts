@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ProfileConfig } from "../config.js";
 
-export interface BridgeAgentFileOptions {
+interface BridgeAgentFileOptions {
   /**
    * Whether to set `excludeDefaultComponents: true` in the custom agent frontmatter.
    * Defaults to `false` so Antigravity's default prompt components stay intact while

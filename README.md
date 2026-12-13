@@ -7,8 +7,7 @@ Standalone **OpenCode v2.5+** server plugin (`@opencode/plugin`) that bridges Go
 >
 > Connecting third-party coding harnesses to Google Antigravity—especially on **consumer Google OAuth subscriptions**—carries real risk of rate limits (`429`) or account restrictions if Google's anti-abuse heuristics flag automated/third-party usage patterns. Even though this plugin uses only the official, unmodified `agy acp` binary and avoids known abuse/fingerprinting patterns, **no third-party bridge can guarantee compliance or immunity from enforcement**.
 >
-> - Prefer **Gemini Enterprise / Vertex AI (ADC)** or **billed Gemini API Key** profiles over consumer OAuth accounts when possible.
-> - Keep the conservative defaults (`excludeDefaultComponents: false`, `allowCacheWarming: false`, `processPerSession: false`) unless you understand the trade-offs.
+> - Subscription OAuth accounts are the primary target of automated/third-party harness enforcement; keep the conservative defaults (`excludeDefaultComponents: false`, `allowCacheWarming: false`, `processPerSession: false`) unless you understand the trade-offs.
 > - Use this plugin at your own discretion and review Google's current Terms of Service before enabling it.
 
 ---

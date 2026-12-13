@@ -1,6 +1,6 @@
 import { APICallError } from "@ai-sdk/provider";
 
-export type ClassifiedErrorKind =
+type ClassifiedErrorKind =
   | "aborted"
   | "missing_binary"
   | "auth"
@@ -11,7 +11,7 @@ export type ClassifiedErrorKind =
   | "transient"
   | "unknown";
 
-export interface ClassifiedAgyError {
+interface ClassifiedAgyError {
   readonly kind: ClassifiedErrorKind;
   readonly message: string;
   readonly statusCode?: number;

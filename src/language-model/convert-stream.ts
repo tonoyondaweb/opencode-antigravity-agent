@@ -4,7 +4,7 @@ import type { DispatchedToolCall } from "../mcp/pending.js";
 
 const QUOTA_PATTERN = /^⚠\s*(?:Individual quota reached|Quota exceeded|Rate limit exceeded)/i;
 
-export interface StreamConverterOptions {
+interface StreamConverterOptions {
   readonly initialUsedTokens?: number;
   /** Number of prior steps already emitted in the same active `session/prompt` turn. */
   readonly priorTurnSteps?: number;
@@ -14,7 +14,7 @@ export interface StreamConverterOptions {
   readonly priorTurnReasoningTokens?: number;
 }
 
-export interface StreamConverterState {
+interface StreamConverterState {
   readonly pushUpdate: (update: AcpSessionUpdate) => LanguageModelV3StreamPart[];
   readonly pushToolCall: (call: DispatchedToolCall) => LanguageModelV3StreamPart[];
   readonly finish: (

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import {
+  appendTurnConstraints,
   convertPromptSliceToAcp,
   DEFAULT_MAX_SEED_CONTEXT_CHARS,
   extractSystemPrompt,
@@ -201,5 +202,49 @@ describe("convertPromptSliceToAcp", () => {
     expect(ctxText).toContain("... [truncated 2000 chars]");
     expect(ctxText).toContain(latestSummary);
     expect(blocks[1]).toEqual({ type: "text", text: "continue from summary" });
+  });
+
+  test("extractTrailingToolResults preserves multimodal image/audio blocks and appendTurnConstraints adds toolChoice/JSON constraints", () => {
+    const prompt: LanguageModelV3Prompt = [
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "tc_1",
+            toolName: "read",
+            output: {
+              type: "content",
+              value: [
+                { type: "text", text: "Attached screenshot" },
+                { type: "image-data", data: "iVBORw0KGgo=", mediaType: "image/png" },
+                { type: "file-data", data: "SUQz", mediaType: "audio/mpeg" },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    expect(extractTrailingToolResults(prompt)).toEqual([
+      {
+        toolCallId: "tc_1",
+        result: {
+          isError: false,
+          content: [
+            { type: "text", text: "Attached screenshot" },
+            { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+            { type: "audio", data: "SUQz", mimeType: "audio/mpeg" },
+          ],
+        },
+      },
+    ]);
+
+    const constrained = appendTurnConstraints([{ type: "text", text: "hi" }], {
+      toolChoice: { type: "tool", toolName: "execute" },
+      responseFormat: { type: "json", schema: { type: "object", properties: { ok: { type: "boolean" } } } },
+    });
+    expect(constrained.length).toBe(2);
+    expect(constrained[1]?.type === "text" ? constrained[1].text : "").toContain("opencode_execute");
+    expect(constrained[1]?.type === "text" ? constrained[1].text : "").toContain("valid JSON");
   });
 });

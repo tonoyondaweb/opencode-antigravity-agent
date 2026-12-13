@@ -7,7 +7,7 @@ import type { AcpPromptBlock } from "../acp/types.js";
 import type { McpToolCallResult, McpToolContent } from "../mcp/pending.js";
 import { toMcpToolName } from "../mcp/names.js";
 
-export interface ExtractedToolResult {
+interface ExtractedToolResult {
   readonly toolCallId: string;
   readonly result: McpToolCallResult;
 }
@@ -104,7 +104,7 @@ const SYSTEM_UPDATE_BLOCK_RE = /<system-update>([\s\S]*?)<\/system-update>/g;
  * Returns true when OpenCode encoded an incremental harness system notice as a
  * `role: "user"` message containing solely `<system-update>...</system-update>` blocks.
  */
-export function isInlineSystemUpdateMessage(msg: LanguageModelV3Message): boolean {
+function isInlineSystemUpdateMessage(msg: LanguageModelV3Message): boolean {
   if (msg.role !== "user" || msg.content.length === 0) return false;
   let combined = "";
   for (const part of msg.content) {
@@ -127,7 +127,7 @@ export function isSystemUpdateMessage(msg: LanguageModelV3Message): boolean {
  * Extracts non-empty update body text(s) from either a `role: "system"` message or
  * an OpenCode `role: "user"` `<system-update>` message.
  */
-export function extractSystemUpdateTexts(msg: LanguageModelV3Message): string[] {
+function extractSystemUpdateTexts(msg: LanguageModelV3Message): string[] {
   if (msg.role === "system") {
     const trimmed = msg.content.trim();
     return trimmed.length > 0 ? [trimmed] : [];

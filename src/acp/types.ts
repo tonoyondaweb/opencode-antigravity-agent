@@ -1,4 +1,4 @@
-export interface JsonRpcRequest {
+interface JsonRpcRequest {
   readonly jsonrpc: "2.0";
   readonly id: number;
   readonly method: string;
@@ -60,12 +60,12 @@ export interface AcpInitializeResult {
   }[];
 }
 
-export interface AcpModelOption {
+interface AcpModelOption {
   readonly modelId: string;
   readonly name: string;
 }
 
-export interface AcpConfigOption {
+interface AcpConfigOption {
   readonly id: string;
   readonly name: string;
   readonly category?: string;

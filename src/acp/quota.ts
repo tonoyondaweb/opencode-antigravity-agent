@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { killChildProcess } from "./client.js";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -6,7 +7,7 @@ import path from "node:path";
 import type { PluginConfig, ProfileConfig } from "../config.js";
 import { profileProviderId } from "../config.js";
 
-export interface QuotaBucket {
+interface QuotaBucket {
   readonly id: string;
   readonly name: string;
   readonly window: string;
@@ -17,7 +18,7 @@ export interface QuotaBucket {
   readonly description?: string;
 }
 
-export interface QuotaGroup {
+interface QuotaGroup {
   readonly name: string;
   readonly description?: string;
   readonly buckets: readonly QuotaBucket[];
@@ -230,21 +231,7 @@ export async function fetchProfileQuota(
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // Ignore if already exited.
-        }
-        const killTimer = setTimeout(() => {
-          if (proc.exitCode === null && !proc.killed) {
-            try {
-              proc.kill("SIGKILL");
-            } catch {
-              // Ignore.
-            }
-          }
-        }, 1_000);
-        killTimer.unref();
+        killChildProcess(proc, 1_000);
         reject(new Error(`Timed out after ${timeoutMs}ms waiting for agy usage --json`));
       }, timeoutMs);
 
